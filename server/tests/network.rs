@@ -237,6 +237,20 @@ fn persistence_session_and_message_pagination() {
     assert_eq!(recent["items"].as_array().unwrap().len(), 100);
     assert_eq!(recent["items"][0]["text"], "4");
     assert_eq!(recent["items"][99]["text"], "103");
+    let context = reopened.ok(
+        &user,
+        json!({"op":"messages","channel":channel,"around":53}),
+    );
+    assert_eq!(context["items"].as_array().unwrap().len(), 21);
+    assert_eq!(context["items"][0]["id"], 43);
+    assert_eq!(context["items"][10]["id"], 53);
+    assert_eq!(context["items"][20]["id"], 63);
+    let first = reopened.ok(&user, json!({"op":"messages","channel":channel,"around":1}));
+    assert_eq!(first["items"].as_array().unwrap().len(), 11);
+    reopened.deny(
+        &user,
+        json!({"op":"messages","channel":channel,"around":1,"query":"x"}),
+    );
     let older = reopened.ok(&user, json!({"op":"messages","channel":channel,"before":4}));
     assert_eq!(older["items"].as_array().unwrap().len(), 3);
     let newer = reopened.ok(&user, json!({"op":"messages","channel":channel,"after":2}));
@@ -468,4 +482,138 @@ fn six_voice_members_session_binding_and_logout() {
     );
     server.deny(&alt, make("rtc_poll", 1));
     server.deny(&users[0], make("rtc_join", 0));
+}
+
+#[test]
+fn replies_search_edits_and_read_positions_share_the_conversation_scope() {
+    let db = Database::new();
+    let s = Running::start(&db.0);
+    let a = s.register("Ivy");
+    let b = s.register("Pine");
+    let outsider = s.register("Guest");
+    let g = s.ok(&a, json!({"op":"create_server","name":"Club"}));
+    let channels = json!({"op":"channels","server":g["id"]});
+    let list = s.ok(&a, channels.clone());
+    let ch = &list["items"][0]["id"];
+    let other = &list["items"][1]["id"];
+    s.ok(
+        &a,
+        json!({"op":"send","channel":ch,"text":"before joining"}),
+    );
+    s.ok(&b, json!({"op":"join_server","invite":g["invite"]}));
+    assert_eq!(s.ok(&b, channels.clone())["items"][0]["unread"], 0);
+    let first = s.ok(&a, json!({"op":"send","channel":ch,"text":"20%_OFF"}));
+    let second = s.ok(&a, json!({"op":"send","channel":ch,"text":"20 percent"}));
+    let reply = s.ok(
+        &b,
+        json!({"op":"send","channel":ch,"text":"收到","reply_to":first["id"]}),
+    );
+    assert_eq!(s.ok(&b, json!({"op":"servers"}))["items"][0]["unread"], 2);
+    assert_eq!(s.ok(&a, channels.clone())["items"][0]["unread"], 1);
+    s.deny(
+        &b,
+        json!({"op":"mark_read","channel":other,"id":first["id"]}),
+    );
+    s.deny(
+        &a,
+        json!({"op":"send","channel":other,"reply_to":first["id"],"text":"oops"}),
+    );
+    s.deny(
+        &a,
+        json!({"op":"edit_message","channel":ch,"id":reply["id"],"text":"moderator"}),
+    );
+    s.deny(
+        &a,
+        json!({"op":"edit_message","channel":ch,"id":first["id"],"text":" "}),
+    );
+    s.deny(
+        &outsider,
+        json!({"op":"messages","channel":ch,"query":"20"}),
+    );
+    for mid in [&second["id"], &first["id"]] {
+        s.ok(&b, json!({"op":"mark_read","channel":ch,"id":mid}));
+    }
+    assert_eq!(s.ok(&b, channels.clone())["items"][0]["unread"], 0);
+    let search = json!({"op":"messages","channel":ch,"query":"%_off"});
+    assert_eq!(
+        s.ok(&a, search.clone())["items"].as_array().unwrap().len(),
+        1
+    );
+    s.ok(
+        &a,
+        json!({"op":"edit_message","channel":ch,"id":first["id"],"text":"八点见"}),
+    );
+    assert_eq!(s.ok(&a, search)["items"], json!([]));
+    let history = json!({"op":"messages","channel":ch});
+    let messages = s.ok(&b, history.clone());
+    assert!(messages["items"][1]["edited_at"].is_number());
+    assert_eq!(messages["items"][3]["reply"]["text"], "八点见");
+    s.ok(&a, json!({"op":"delete_message","id":first["id"]}));
+    assert_eq!(
+        s.ok(&b, history)["items"][2]["reply"],
+        json!({"deleted":true})
+    );
+    s.deny(
+        &b,
+        json!({"op":"send","channel":ch,"text":"oops","reply_to":first["id"]}),
+    );
+    s.ok(&a, json!({"op":"add_friend","name":b["name"]}));
+    s.ok(&b, json!({"op":"accept_friend","user":a["id"]}));
+    let dm = s.ok(
+        &a,
+        json!({"op":"send","user":b["id"],"filename":"排班表.txt","data":"WA=="}),
+    );
+    let friends = json!({"op":"friends"});
+    assert_eq!(s.ok(&b, friends.clone())["items"][0]["unread"], 1);
+    s.deny(
+        &b,
+        json!({"op":"send","channel":ch,"reply_to":dm["id"],"text":"no"}),
+    );
+    s.deny(
+        &b,
+        json!({"op":"edit_message","user":a["id"],"id":dm["id"],"text":"no"}),
+    );
+    s.ok(
+        &b,
+        json!({"op":"send","user":a["id"],"reply_to":dm["id"],"text":"确认"}),
+    );
+    let found = s.ok(&b, json!({"op":"messages","user":a["id"],"query":"排班"}));
+    assert_eq!(found["items"][0]["id"], dm["id"]);
+    assert_eq!(found["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        s.ok(&b, json!({"op":"messages","user":a["id"],"query":"pine"}))["items"][0]["reply"]["text"],
+        "排班表.txt"
+    );
+    s.ok(&b, json!({"op":"mark_read","user":a["id"],"id":dm["id"]}));
+    drop(s);
+    let s = Running::start(&db.0);
+    assert_eq!(s.ok(&b, friends.clone())["items"][0]["unread"], 0);
+    assert_eq!(s.ok(&a, friends)["items"][0]["unread"], 1);
+    assert_eq!(s.ok(&b, channels)["items"][0]["unread"], 0);
+    s.ok(&b, json!({"op":"remove_friend","user":a["id"]}));
+    s.deny(&b, json!({"op":"messages","user":a["id"],"query":"排班"}));
+}
+
+#[test]
+fn upgrading_history_starts_read_and_preserves_new_unread_after_restart() {
+    let db = Database::new();
+    let s = Running::start(&db.0);
+    let a = s.register("Admin");
+    let b = s.register("Member");
+    let g = s.ok(&a, json!({"op":"create_server","name":"Club"}));
+    s.ok(&b, json!({"op":"join_server","invite":g["invite"]}));
+    let ch = s.ok(&a, json!({"op":"channels","server":g["id"]}))["items"][0]["id"].clone();
+    let send = json!({"op":"send","channel":ch,"text":"hello"});
+    s.ok(&a, send.clone());
+    drop(s);
+    rusqlite::Connection::open(&db.0).unwrap().execute_batch(
+        "DROP TABLE message_replies; DROP TABLE message_edits; DROP TABLE channel_reads; DROP TABLE dm_reads; PRAGMA user_version=1;"
+    ).unwrap();
+    let s = Running::start(&db.0);
+    let servers = json!({"op":"servers"});
+    assert_eq!(s.ok(&b, servers.clone())["items"][0]["unread"], 0);
+    s.ok(&a, send);
+    drop(s);
+    let s = Running::start(&db.0);
+    assert_eq!(s.ok(&b, servers)["items"][0]["unread"], 1);
 }

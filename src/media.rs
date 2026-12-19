@@ -110,8 +110,10 @@ pub fn push_audio(mixer: &Mixer, id: usize, data: &[u8]) {
         q.clear();
     }
     q.extend(
-        data.chunks_exact(2)
-            .map(|v| i16::from_le_bytes([v[0], v[1]]) as f32 / 32768.),
+        data.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&v| i16::from_le_bytes(v) as f32 / 32768.),
     );
 }
 
@@ -144,8 +146,8 @@ fn desktop() -> Option<Vec<u8>> {
             if StretchBlt(dc, 0, 0, w, h, screen, 0, 0, sw, sh, SRCCOPY | CAPTUREBLT) != 0 {
                 GdiFlush();
                 let buf = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
-                for p in buf.chunks_exact(4) {
-                    pixels.extend_from_slice(&[p[2], p[1], p[0]]);
+                for &[b, g, r, _] in buf.as_chunks::<4>().0 {
+                    pixels.extend_from_slice(&[r, g, b]);
                 }
             }
             SelectObject(dc, old);

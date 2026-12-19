@@ -164,7 +164,7 @@ impl Desk {
     }
     fn tiles(&self, c: &Call, small: bool, width: f32, cx: &mut Context<Self>) -> Div {
         let count = c.live.people.len();
-        let available = width - 337. - if self.show_chat { 307. } else { 0. };
+        let available = width - 337. - if self.show_chat { 335. } else { 0. };
         let columns = ((available / if small { 148. } else { 190. }) as usize)
             .max(1)
             .min(if small {
@@ -367,12 +367,20 @@ impl Desk {
                             .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Invite, w, cx))),
                     )
                     .child(
-                        tool("show-chat", "message-circle", "展开或收起文字聊天").on_click(
-                            cx.listener(|s, _, _, cx| {
+                        tool("show-chat", "message-circle", "展开或收起文字聊天")
+                            .relative()
+                            .when(!self.show_chat && unread(self.data.channel()) > 0, |b| {
+                                b.child(
+                                    unread_badge(unread(self.data.channel()))
+                                        .absolute()
+                                        .top(px(-7.))
+                                        .right(px(-9.)),
+                                )
+                            })
+                            .on_click(cx.listener(|s, _, _, cx| {
                                 s.show_chat = !s.show_chat;
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     ),
             );
         }
@@ -431,9 +439,9 @@ impl Desk {
                         ))
                         .tooltip(move |w, c| {
                             component::tooltip::Tooltip::new(if mic {
-                                "静音"
+                                "静音  Ctrl+Shift+M"
                             } else {
-                                "开启麦克风"
+                                "开启麦克风  Ctrl+Shift+M"
                             })
                             .build(w, c)
                         })
@@ -449,6 +457,14 @@ impl Desk {
                             21.,
                             if deaf { RED } else { WHITE },
                         ))
+                        .tooltip(move |w, c| {
+                            component::tooltip::Tooltip::new(if deaf {
+                                "恢复声音  Ctrl+Shift+D"
+                            } else {
+                                "关闭接收声音  Ctrl+Shift+D"
+                            })
+                            .build(w, c)
+                        })
                         .on_click(cx.listener(move |s, _, _, _| s.command(Command::Deaf(!deaf)))),
                 )
                 .child(

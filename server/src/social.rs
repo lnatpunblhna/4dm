@@ -65,6 +65,24 @@ impl Social {
         let db = Connection::open(path).map_err(io::Error::other)?;
         db.execute_batch(include_str!("schema.sql"))
             .map_err(io::Error::other)?;
+        // On first upgrade, do not badge the entire existing history as new.
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(io::Error::other)?;
+        if version < 2 {
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+                 INSERT OR IGNORE INTO channel_reads(reader,channel,last_id)
+                 SELECT m.user,c.id,(SELECT max(id) FROM messages WHERE channel=c.id)
+                 FROM memberships m JOIN channels c ON c.server=m.server;
+                 INSERT OR IGNORE INTO dm_reads(reader,peer,last_id)
+                 SELECT recipient,sender,max(id) FROM messages WHERE recipient IS NOT NULL
+                 GROUP BY recipient,sender;
+                 PRAGMA user_version=2;
+                 COMMIT;",
+            )
+            .map_err(io::Error::other)?;
+        }
         Ok(Self {
             db: Mutex::new(db),
             auth: Mutex::new(()),
@@ -84,7 +102,7 @@ impl Social {
     fn dispatch(&self, q: &Value) -> Result<Value> {
         let op = field(q, "op")?;
         if op == "hello" {
-            return Ok(json!({"version":env!("CARGO_PKG_VERSION")}));
+            return Ok(json!({"version":env!("CARGO_PKG_VERSION"),"message_tools":true}));
         }
         if matches!(op, "register" | "login") {
             return self.authenticate(q, op == "register");
@@ -108,7 +126,9 @@ impl Social {
             "add_friend" | "accept_friend" | "remove_friend" | "friends" => {
                 friends(&tx, me, op, q)?
             }
-            "send" | "messages" | "download" | "delete_message" => messages(&tx, me, op, q)?,
+            "send" | "messages" | "download" | "delete_message" | "edit_message" | "mark_read" => {
+                messages(&tx, me, op, q)?
+            }
             "channels" => {
                 let mut channels = community(&tx, me, op, q)?;
                 self.calls.roster(&mut channels);
@@ -211,11 +231,17 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
         "servers" => {
             return list(
                 db,
-                "SELECT s.id,s.name,m.role,s.invite FROM memberships m JOIN servers s ON s.id=m.server WHERE m.user=? ORDER BY s.id",
+                "SELECT s.id,s.name,m.role,s.invite,
+                 (SELECT coalesce(sum(
+                     (SELECT count(*) FROM messages t WHERE t.channel=c.id
+                      AND t.id>coalesce(r.last_id,0) AND t.sender!=?1)
+                  ),0) FROM channels c LEFT JOIN channel_reads r ON r.reader=?1 AND r.channel=c.id
+                  WHERE c.server=s.id)
+                 FROM memberships m JOIN servers s ON s.id=m.server WHERE m.user=?1 ORDER BY s.id",
                 [me],
                 |r| {
                     Ok(
-                        json!({"id":r.get::<_,Id>(0)?,"name":r.get::<_,String>(1)?,"role":r.get::<_,String>(2)?,"invite":r.get::<_,String>(3)?}),
+                        json!({"id":r.get::<_,Id>(0)?,"name":r.get::<_,String>(1)?,"role":r.get::<_,String>(2)?,"invite":r.get::<_,String>(3)?,"unread":r.get::<_,Id>(4)?}),
                     )
                 },
             );
@@ -240,10 +266,18 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
                 })
                 .optional()?
                 .ok_or(Client("社区邀请码无效"))?;
-            db.execute(
+            let joined = db.execute(
                 "INSERT INTO memberships VALUES(?,?,'member') ON CONFLICT DO NOTHING",
                 [server, me],
             )?;
+            if joined == 1 {
+                db.execute(
+                    "INSERT OR REPLACE INTO channel_reads(reader,channel,last_id)
+                     SELECT ?1,c.id,coalesce((SELECT max(id) FROM messages WHERE channel=c.id),0)
+                     FROM channels c WHERE c.server=?2",
+                    [me, server],
+                )?;
+            }
             return Ok(json!({"id":server}));
         }
         "voice_auth" => {
@@ -258,11 +292,15 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
     match op {
         "channels" => list(
             db,
-            "SELECT id,name,kind FROM channels WHERE server=? ORDER BY id",
-            [server],
+            "SELECT c.id,c.name,c.kind,
+             (SELECT count(*) FROM messages t WHERE t.channel=c.id AND t.sender!=?2
+              AND t.id>coalesce(r.last_id,0))
+             FROM channels c LEFT JOIN channel_reads r ON r.channel=c.id AND r.reader=?2
+             WHERE c.server=?1 ORDER BY c.id",
+            [server, me],
             |r| {
                 Ok(
-                    json!({"id":r.get::<_,Id>(0)?,"name":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?}),
+                    json!({"id":r.get::<_,Id>(0)?,"name":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"unread":r.get::<_,Id>(3)?}),
                 )
             },
         ),
@@ -348,10 +386,13 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
 fn friends(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
     match op{
         "friends"=>list(db,
-            "SELECT u.id,u.name,CASE WHEN f.accepted THEN 'friend' WHEN f.sender=?1 THEN 'outgoing' ELSE 'incoming' END
+            "SELECT u.id,u.name,CASE WHEN f.accepted THEN 'friend' WHEN f.sender=?1 THEN 'outgoing' ELSE 'incoming' END,
+             CASE WHEN f.accepted THEN (SELECT count(*) FROM messages t WHERE t.sender=u.id
+                 AND t.recipient=?1 AND t.id>coalesce(r.last_id,0)) ELSE 0 END
              FROM friends f JOIN users u ON u.id=CASE WHEN f.sender=?1 THEN f.recipient ELSE f.sender END
+             LEFT JOIN dm_reads r ON r.reader=?1 AND r.peer=u.id
              WHERE f.sender=?1 OR f.recipient=?1 ORDER BY u.name",
-            [me], |r|Ok(json!({"id":r.get::<_,Id>(0)?,"name":r.get::<_,String>(1)?,"status":r.get::<_,String>(2)?}))),
+            [me], |r|Ok(json!({"id":r.get::<_,Id>(0)?,"name":r.get::<_,String>(1)?,"status":r.get::<_,String>(2)?,"unread":r.get::<_,Id>(3)?}))),
         "add_friend"=>{
             let target:Id=db.query_row("SELECT id FROM users WHERE name=?",[label(q,"name",24)?],|r|r.get(0)).optional()?.ok_or(Client("找不到此用户"))?;
             if target==me{return Err(Client("不能添加自己为好友"));}
@@ -359,7 +400,12 @@ fn friends(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
             Ok(json!({"ok":true}))
         }
         "accept_friend"=>{
-            if db.execute("UPDATE friends SET accepted=1 WHERE sender=? AND recipient=? AND accepted=0",[id(q,"user")?,me])?==0{return Err(Client("找不到此好友申请"));}
+            let peer=id(q,"user")?;
+            if db.execute("UPDATE friends SET accepted=1 WHERE sender=? AND recipient=? AND accepted=0",[peer,me])?==0{return Err(Client("找不到此好友申请"));}
+            for pair in [[me,peer],[peer,me]] {
+                db.execute("INSERT OR REPLACE INTO dm_reads(reader,peer,last_id)
+                    SELECT ?1,?2,coalesce(max(id),0) FROM messages WHERE recipient=?1 AND sender=?2",pair)?;
+            }
             Ok(json!({"ok":true}))
         }
         _=>{
@@ -439,10 +485,22 @@ fn message_by_id(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> 
         Ok(json!({"ok":true}))
     }
 }
+fn valid_body(text: &str, has_file: bool) -> Result<&str> {
+    let body = text.trim();
+    if body.is_empty() && !has_file {
+        return Err(Client("不能发送空消息"));
+    }
+    if body.len() > 8192 || body.contains(char::from(0)) {
+        return Err(Client("消息过长或格式错误"));
+    }
+    Ok(body)
+}
+
 fn messages(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
     if matches!(op, "download" | "delete_message") {
         return message_by_id(db, me, op, q);
     }
+    // All read, edit and reply requests use the same authorized conversation.
     let (channel, user) = match (q["channel"].as_i64(), q["user"].as_i64()) {
         (Some(c), None) => {
             channel_role(db, c, me)?;
@@ -454,47 +512,151 @@ fn messages(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
         }
         _ => return Err(Client("请指定一个频道或好友")),
     };
+    let scope = if channel.is_some() {
+        "m.channel=?1"
+    } else {
+        "((m.sender=?1 AND m.recipient=?2) OR (m.sender=?2 AND m.recipient=?1))"
+    };
+    let target = channel.or(user).unwrap();
+    let lookup = |mid: Id| -> Result<(Id, bool)> {
+        let sql = format!(
+            "SELECT m.sender,m.filename IS NOT NULL FROM messages m WHERE {scope} AND m.id=?3"
+        );
+        db.query_row(&sql, [target, me, mid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .ok_or(Client("消息不存在或已被删除"))
+    };
+    if op == "mark_read" {
+        let through = id(q, "id")?;
+        lookup(through)?;
+        let sql = if channel.is_some() {
+            "INSERT INTO channel_reads(reader,channel,last_id) VALUES(?,?,?)
+             ON CONFLICT(reader,channel) DO UPDATE SET last_id=max(last_id,excluded.last_id)"
+        } else {
+            "INSERT INTO dm_reads(reader,peer,last_id) VALUES(?,?,?)
+             ON CONFLICT(reader,peer) DO UPDATE SET last_id=max(last_id,excluded.last_id)"
+        };
+        db.execute(sql, [me, target, through])?;
+        return Ok(json!({"ok":true}));
+    }
+    if op == "edit_message" {
+        let mid = id(q, "id")?;
+        let (author, has_file) = lookup(mid)?;
+        if author != me {
+            return Err(Client("只能编辑自己发送的消息"));
+        }
+        let body = valid_body(field(q, "text")?, has_file)?;
+        if db.execute(
+            "UPDATE messages SET body=? WHERE id=? AND body!=?",
+            params![body, mid, body],
+        )? > 0
+        {
+            db.execute(
+                "INSERT OR REPLACE INTO message_edits(message,edited_at) VALUES(?,unixepoch())",
+                [mid],
+            )?;
+        }
+        return Ok(json!({"id":mid}));
+    }
     if op == "send" {
-        let body = q["text"].as_str().unwrap_or("").trim();
         let (filename, data) = file(q)?;
-        if body.is_empty() && filename.is_none() {
-            return Err(Client("不能发送空消息"));
-        }
-        if body.len() > 8192 || body.contains(char::from(0)) {
-            return Err(Client("消息过长或格式错误"));
-        }
+        let body = valid_body(q["text"].as_str().unwrap_or(""), filename.is_some())?;
+        let parent = if q["reply_to"].is_null() {
+            None
+        } else {
+            let mid = id(q, "reply_to")?;
+            lookup(mid)?;
+            Some(mid)
+        };
         db.execute("INSERT INTO messages(sender,recipient,channel,body,filename,payload) VALUES(?,?,?,?,?,?)",
             params![me,user,channel,body,filename,data])?;
-        return Ok(json!({"id":db.last_insert_rowid()}));
+        let mid = db.last_insert_rowid();
+        if let Some(parent) = parent {
+            db.execute(
+                "INSERT INTO message_replies(message,parent) VALUES(?,?)",
+                [mid, parent],
+            )?;
+        }
+        return Ok(json!({"id":mid}));
     }
-    let after = q["after"].as_i64().unwrap_or(0).max(0);
-    let before = q["before"].as_i64().unwrap_or(i64::MAX);
-    let desc = after == 0;
-    let scope = if channel.is_some() {
-        "m.channel=?3"
+    let search = q["query"].as_str().unwrap_or("").trim();
+    if search.chars().count() > 128 || search.contains(char::from(0)) {
+        return Err(Client("搜索内容最长 128 个字符"));
+    }
+    let (after, before) = if q["around"].is_null() {
+        (
+            q["after"].as_i64().unwrap_or(0).max(0),
+            q["before"].as_i64().unwrap_or(i64::MAX),
+        )
     } else {
-        "((m.sender=?3 AND m.recipient=?4) OR (m.sender=?4 AND m.recipient=?3))"
+        let mid = id(q, "around")?;
+        if !search.is_empty() || !q["before"].is_null() || !q["after"].is_null() {
+            return Err(Client("定位消息时不能同时搜索或翻页"));
+        }
+        match lookup(mid) {
+            Ok(_) => (),
+            Err(Client(_)) => return Ok(json!({"items":[]})),
+            Err(e) => return Err(e),
+        }
+        // A conversation's message IDs are interleaved with other rooms.
+        let bounds = format!(
+            "SELECT (SELECT m.id FROM messages m WHERE {scope} AND m.id<?3 ORDER BY m.id DESC LIMIT 1 OFFSET 10),
+                    (SELECT m.id FROM messages m WHERE {scope} AND m.id>?3 ORDER BY m.id ASC LIMIT 1 OFFSET 10)"
+        );
+        db.query_row(&bounds, [target, me, mid], |r| {
+            Ok((
+                r.get::<_, Option<Id>>(0)?.unwrap_or(0),
+                r.get::<_, Option<Id>>(1)?.unwrap_or(i64::MAX),
+            ))
+        })?
     };
+    let desc = after == 0;
     let order = if desc { "DESC" } else { "ASC" };
-    // Only fixed SQL fragments are substituted. User values are bound parameters.
+    // instr treats %, _ and backslashes literally. No file data or prior
+    // versions are included in search results or in quoted previews.
     let sql = format!(
-        "SELECT m.id,m.sender,u.name,m.body,m.sent_at,m.filename
+        "SELECT m.id,m.sender,u.name,m.body,m.sent_at,m.filename,e.edited_at,
+                q.message,q.parent,author.name,substr(coalesce(nullif(p.body,''),p.filename),1,160)
          FROM messages m JOIN users u ON u.id=m.sender
-         WHERE m.id>?1 AND m.id<?2 AND {scope} ORDER BY m.id {order} LIMIT 100"
+         LEFT JOIN message_edits e ON e.message=m.id
+         LEFT JOIN message_replies q ON q.message=m.id
+         LEFT JOIN messages p ON p.id=q.parent
+         LEFT JOIN users author ON author.id=p.sender
+         WHERE {scope} AND m.id>?3 AND m.id<?4 AND
+           (?5='' OR instr(lower(m.body),lower(?5)) OR instr(lower(u.name),lower(?5))
+                  OR instr(lower(m.filename),lower(?5)))
+         ORDER BY m.id {order} LIMIT 100"
     );
-    let mut args = vec![after, before];
-    if let Some(c) = channel {
-        args.push(c);
-    } else if let Some(u) = user {
-        args.extend([me, u]);
-    }
     let mut stmt = db.prepare_cached(&sql)?;
-    let mut items=stmt.query_map(rusqlite::params_from_iter(args),|r|{
-        let id:Id=r.get(0)?;
-        let filename:Option<String>=r.get(5)?;
-        Ok(json!({"id":id,"sender":r.get::<_,Id>(1)?,"name":r.get::<_,String>(2)?,"text":r.get::<_,String>(3)?,
-            "time":r.get::<_,Id>(4)?,"file":filename.as_ref().map(|_|id),"filename":filename}))
-    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut items = stmt
+        .query_map(params![target, me, after, before, search], |r| {
+            let id: Id = r.get(0)?;
+            let filename: Option<String> = r.get(5)?;
+            let mut item = json!({
+                "id": id,
+                "sender": r.get::<_, Id>(1)?,
+                "name": r.get::<_, String>(2)?,
+                "text": r.get::<_, String>(3)?,
+                "time": r.get::<_, Id>(4)?,
+                "file": filename.as_ref().map(|_| id),
+                "filename": filename
+            });
+            if let Some(time) = r.get::<_, Option<Id>>(6)? {
+                item["edited_at"] = json!(time);
+            }
+            if r.get::<_, Option<Id>>(7)?.is_some() {
+                item["reply"] = match r.get::<_, Option<Id>>(8)? {
+                    Some(mid) => json!({
+                        "id": mid,
+                        "name": r.get::<_, String>(9)?,
+                        "text": r.get::<_, String>(10)?
+                    }),
+                    None => json!({"deleted": true}),
+                };
+            }
+            Ok(item)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     if desc {
         items.reverse();
     }

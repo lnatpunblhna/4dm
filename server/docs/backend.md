@@ -1,4 +1,4 @@
-# 4dm 0.7 服务端与接口
+# 4dm 0.7.1 服务端与接口
 
 一个 4dmServer 进程可以托管多个社区。账号、好友、社区、频道、消息和附件存入 SQLite。WebRTC 的在线成员与待取信令保存在内存里，重启服务后需要重新加入通话。
 
@@ -72,7 +72,7 @@ print(rpc({"op": "hello"}))
 
 | op | 其他请求字段 | 成功响应 |
 |---|---|---|
-| hello | 无 | version |
+| hello | 无 | version 和 message_tools。后者为 true 时支持未读计数、引用、编辑、搜索和定位 |
 | register | name, password | id, name, token |
 | login | name, password | id, name, token |
 | logout | 无 | 成功，注销当前令牌并移除该登录下的语音连接记录 |
@@ -85,12 +85,12 @@ print(rpc({"op": "hello"}))
 
 | op | 其他请求字段 | 成功响应及权限 |
 |---|---|---|
-| servers | 无 | 本人已加入的社区列表，每项包含 id, name, role, invite |
+| servers | 无 | 本人已加入的社区列表，每项包含 id, name, role, invite, unread |
 | create_server | name | id, invite，创建者为 owner |
 | join_server | invite | id，重复加入保持原身份 |
 | leave_server | server | 成功，owner 不可退出 |
 | rotate_invite | server | invite，旧码失效，需 admin 或 owner |
-| channels | server | 频道列表，每项包含 id, name, kind，正在通话的语音频道还会返回 participants 用户 ID 数组，需社区成员 |
+| channels | server | 频道列表，每项包含 id, name, kind, unread，正在通话的语音频道还会返回 participants 用户 ID 数组，需社区成员 |
 | create_channel | server, name, kind | id，kind 为 text 或 voice，需 admin 或 owner |
 | delete_channel | server, channel | 成功，删除频道及所属消息、附件和信令，需 admin 或 owner |
 | members | server | 成员列表，每项包含 id, name, role，需社区成员 |
@@ -103,18 +103,23 @@ print(rpc({"op": "hello"}))
 
 | op | 其他请求字段 | 成功响应 |
 |---|---|---|
-| friends | 无 | 列表，每项包含 id, name, status，状态为 incoming、outgoing 或 friend |
+| friends | 无 | 列表，每项包含 id, name, status, unread，状态为 incoming、outgoing 或 friend |
 | add_friend | name | 成功，发送申请 |
 | accept_friend | user | 成功，接受对方申请 |
 | remove_friend | user | 成功，取消申请、拒绝申请或解除好友关系 |
-| send | channel 或 user，text，附件可传 filename 和 data | 消息 id |
-| messages | channel 或 user，可传 after、before | 消息列表 |
+| send | channel 或 user，text，可传 reply_to，附件可传 filename 和 data | 消息 id |
+| messages | channel 或 user，可传 after、before、query，或单独传 around | 消息列表 |
+| edit_message | channel 或 user，id，text | 消息 id，仅作者可修改正文，附件保持不变 |
+| mark_read | channel 或 user，id | 成功，将该对话的已读位置向前推进至指定消息 |
 | download | file | filename, data |
 | delete_message | id | 成功，删除消息和附件 |
 
 - `channel` 与 `user` 二选一。社区成员可在两种频道发消息。私信的 `user` 是另一方的账号 ID，双方须为已确认好友。解除关系后无法读写历史私信或下载私信附件，恢复好友关系后可再次读取。
 - `text` 的 UTF-8 长度最多 8192 字节。纯文件消息可省略文字。附件名最多 128 字符，不可含目录或路径分隔符。附件内容用标准带填充的 Base64，原始数据最多 8 MiB。调用下载后，客户端应让用户选择本地保存位置。
 - 每条消息含 `id, sender, name, text, time, file, filename`。时间是 Unix 秒，文件 ID 是附带文件的消息 ID。无附件时最后两项均为空值。使用 `after=0` 取最新 100 条，`before=最早消息ID` 向前翻页，`after=已读最大ID` 获取后续最多 100 条。边界不含端点，列表按 ID 升序。
+- `query` 最长 128 字符，按字面子串搜索正文、发送者和文件名，忽略 ASCII 字母大小写。可配合翻页。使用 `around=消息ID` 定位时，返回该消息及其前后各至多 10 条消息。目标已删除或不属于此对话时返回空列表。
+- `reply_to` 必须是同一对话内存在的消息 ID。回复的 `reply` 字段含 `id, name, text`，其中 `text` 为原文或文件名的前 160 个字符。原文删除后变为 `{"deleted":true}`。编辑正文会更新引用预览，并在原消息上增加 Unix 秒时间戳 `edited_at`。
+- `unread` 只统计已读位置之后由其他人发送的消息。社区计数为各频道之和。初次升级、加入社区和接受好友申请会将相应历史标为已读。`messages` 只读，客户端应在用户看到最新消息时调用 `mark_read`，传入实际显示的最后一条消息 ID。其他设备提交较早的位置不会造成回退。
 - 普通用户可删除本人发送的消息，owner 和 admin 可删除所属社区频道的其他消息。管理员无法查看或删除他人的私信。
 
 ## 语音与屏幕共享

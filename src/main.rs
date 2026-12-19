@@ -227,9 +227,9 @@ impl ClassicRoom {
         self.channel = index;
         self.me = 2;
         self.joined = true;
-        for i in 0..4 {
+        for (i, name) in NAMES.into_iter().enumerate() {
             if index == 0 || i == 2 || i == index - 1 {
-                self.members.insert(i, Member::new(NAMES[i], i < 2));
+                self.members.insert(i, Member::new(name, i < 2));
             }
         }
         if index == 0 {
@@ -507,8 +507,10 @@ impl ClassicRoom {
                         media::push_audio(&self.mixer, i, &data);
                     }
                     if data
-                        .chunks_exact(2)
-                        .any(|v| i16::from_le_bytes([v[0], v[1]]).unsigned_abs() > 1100)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .any(|&v| i16::from_le_bytes(v).unsigned_abs() > 1100)
                         && let Some(m) = self.members.get_mut(&i)
                     {
                         m.last_spoke = Some(Instant::now());

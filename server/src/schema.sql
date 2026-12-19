@@ -59,4 +59,28 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS channel_history ON messages(channel,id);
 CREATE INDEX IF NOT EXISTS dm_history ON messages(sender,recipient,id);
-PRAGMA user_version=1;
+-- Store only the reference. Edits and deletions must also affect quotations.
+CREATE TABLE IF NOT EXISTS message_replies (
+    message INTEGER PRIMARY KEY REFERENCES messages ON DELETE CASCADE,
+    parent INTEGER REFERENCES messages ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS replies_by_parent ON message_replies(parent);
+CREATE TABLE IF NOT EXISTS message_edits (
+    message INTEGER PRIMARY KEY REFERENCES messages ON DELETE CASCADE,
+    edited_at INTEGER NOT NULL
+);
+
+-- A deleted message must not reset a reader's position.
+CREATE TABLE IF NOT EXISTS channel_reads (
+    reader INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
+    channel INTEGER NOT NULL REFERENCES channels ON DELETE CASCADE,
+    last_id INTEGER NOT NULL,
+    PRIMARY KEY(reader,channel)
+);
+CREATE TABLE IF NOT EXISTS dm_reads (
+    reader INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
+    peer INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
+    last_id INTEGER NOT NULL,
+    PRIMARY KEY(reader,peer)
+);
+CREATE INDEX IF NOT EXISTS channel_activity ON messages(channel,id,sender) WHERE channel IS NOT NULL;

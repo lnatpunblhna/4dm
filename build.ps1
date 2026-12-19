@@ -26,7 +26,7 @@ try {
     # Only ship the named files. An existing server may keep its database here.
     $assets = @(
         "README.md", "LICENSE", "LICENSE-LUCIDE", "native-audio/LICENSE-AUDIO",
-        "docs/images/native-call.png", "docs/images/audio.png",
+        "docs/images/native-call.png", "docs/images/audio.png", "docs/images/chat.png",
         "server/docs/backend.md", "native-rtc/README.md", "native-screen/README.md",
         "native-audio/README.md", "extensions/README.md",
         "extensions/examples/team.json", "extensions/examples/fourdm_bot.py"

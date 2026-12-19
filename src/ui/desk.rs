@@ -1,4 +1,6 @@
 mod audio;
+mod chat;
+use chat::{History, unread, unread_badge};
 mod voice;
 use super::*;
 use crate::call::Command;
@@ -47,6 +49,9 @@ enum Dialog {
     Friend,
     Settings,
     Emoji,
+    Search,
+    Message(Id),
+    Edit(Id),
     Sharing,
     Sound,
     Device(bool),
@@ -71,8 +76,17 @@ impl Data {
         mut server: Id,
         mut target: Id,
         before: Option<Id>,
+        around: Option<Id>,
+        query: &str,
+        read: Option<Id>,
     ) -> Result<Self, String> {
         let requested = target;
+        if let Some(mid) = read {
+            let mut req = Self::conversation(server, target, "mark_read");
+            req["id"] = json!(mid);
+            // A concurrently deleted message must not prevent a roster refresh.
+            let _ = c.rpc(req);
+        }
         let servers = list(c.rpc(json!({"op":"servers"}))?);
         let friends = list(c.rpc(json!({"op":"friends"}))?);
         let (mut channels, mut members) = (vec![], vec![]);
@@ -95,6 +109,14 @@ impl Data {
                 && let Some(cursor) = before
             {
                 req["before"] = json!(cursor);
+            }
+            if target == requested && !query.is_empty() {
+                req["query"] = json!(query);
+            }
+            if target == requested
+                && let Some(mid) = around
+            {
+                req["around"] = json!(mid);
             }
             list(c.rpc(req)?)
         } else {
@@ -145,10 +167,12 @@ pub struct Desk {
     password: Entity<InputState>,
     arg: Entity<InputState>,
     draft: Entity<InputState>,
+    shortcuts: FocusHandle,
     file: Option<PathBuf>,
     avatars: [Picture; 4],
     scroll: ScrollHandle,
     pages: Vec<Id>,
+    history: History,
     modal: Option<Dialog>,
     error: String,
     info: String,
@@ -255,10 +279,12 @@ impl Desk {
             password,
             arg,
             draft,
+            shortcuts: cx.focus_handle(),
             file: None,
             avatars,
             scroll: ScrollHandle::new(),
             pages: vec![],
+            history: History::default(),
             modal: None,
             error: String::new(),
             info: String::new(),
@@ -290,6 +316,10 @@ impl Desk {
         self.info_at = Instant::now();
     }
     fn tick(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        // Keep window shortcuts reachable after a modal or chat pane closes.
+        if self.page == Page::Home && !self.shortcuts.contains_focused(win, cx) {
+            self.shortcuts.focus(win, cx);
+        }
         if let Some(call) = &mut self.call {
             let (dirty, note) = call.tick(&mut self.frame, win);
             self.audio
@@ -328,10 +358,14 @@ impl Desk {
             && !self.busy
             && self.refresh.elapsed().as_millis() > 1450
         {
-            self.sync(cx);
+            let read = self.read_through(win);
+            self.load_data(read, cx);
         }
     }
     fn sync(&mut self, cx: &mut Context<Self>) {
+        self.load_data(None, cx)
+    }
+    fn load_data(&mut self, read: Option<Id>, cx: &mut Context<Self>) {
         if self.page != Page::Home {
             return;
         }
@@ -342,10 +376,14 @@ impl Desk {
             self.rev,
             self.client.clone(),
         );
-        let before = self.pages.last().copied();
-        let task = cx
-            .background_executor()
-            .spawn(async move { Data::load(&client, server, target, before) });
+        let before = self
+            .history
+            .before(&self.pages, &self.data.messages, self.at_bottom());
+        let query = self.history.query.clone();
+        let around = self.history.focus;
+        let task = cx.background_executor().spawn(async move {
+            Data::load(&client, server, target, before, around, &query, read)
+        });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |s, cx| {
@@ -357,25 +395,39 @@ impl Desk {
                 match result {
                     Ok(snapshot) => {
                         s.online = true;
-                        let scroll =
-                            s.data.messages.last().map(id) != snapshot.messages.last().map(id);
-                        if s.data.target != snapshot.target || s.data.server != snapshot.server {
+                        let changed =
+                            s.data.target != snapshot.target || s.data.server != snapshot.server;
+                        let scroll = changed
+                            || s.history.follow
+                            || (s.at_bottom()
+                                && s.data.messages.last().map(id)
+                                    != snapshot.messages.last().map(id));
+                        s.history.follow = false;
+                        if changed {
+                            s.history.reset_view();
                             s.clear_inputs = true;
                             s.pages.clear();
                             s.file = None;
                             s.modal = None;
                         }
+                        s.history.reconcile(&snapshot);
                         s.data = snapshot;
-                        if scroll {
+                        if scroll
+                            && let Some(mid) = s.history.focus
+                            && let Some(index) = s.data.messages.iter().position(|m| id(m) == mid)
+                        {
+                            s.scroll.scroll_to_top_of_item(index.saturating_sub(2));
+                        } else if scroll {
                             s.scroll.scroll_to_bottom();
                         }
                         if let Some(overlay) = &s.overlay {
+                            let live = s.history.is_live(&s.pages);
                             let mut lines = s
                                 .data
                                 .messages
                                 .iter()
                                 .rev()
-                                .take(4)
+                                .take(if live { 4 } else { 0 })
                                 .map(|m| {
                                     format!(
                                         "{}  {}",
@@ -471,11 +523,16 @@ impl Desk {
                 | "remove_friend"
         );
         if self.clear_inputs {
+            if matches!(op, "create_server" | "join_server" | "create_channel") {
+                self.save_draft(cx);
+            }
+            self.history.reset_view();
             self.file = None;
             self.pages.clear();
         }
         match op {
             "hello" => {
+                self.history.enabled = v["message_tools"] == true;
                 if !st(&v, "version").starts_with("0.7.") {
                     self.error = "请使用 0.7 版本服务端".into();
                     return;
@@ -498,7 +555,10 @@ impl Desk {
                 self.data.server = id(&v);
                 self.data.target = 0;
             }
-            "create_channel" => self.data.target = id(&v),
+            "create_channel" => {
+                self.data.messages.clear();
+                self.data.target = id(&v);
+            }
             "leave_server" => {
                 self.data = Data::default();
                 self.call = None;
@@ -510,7 +570,12 @@ impl Desk {
                 cx.write_to_clipboard(ClipboardItem::new_string(st(&v, "invite")));
                 self.notify("新邀请码已复制");
             }
+            "edit_message" => self.notify("消息已更新"),
             "send" => {
+                self.history.follow = true;
+                self.history
+                    .drafts
+                    .remove(&(self.data.server, self.data.target));
                 self.file = None;
                 self.scroll.scroll_to_bottom();
             }
@@ -548,6 +613,10 @@ impl Desk {
         });
         self.clear_inputs = true;
         self.pages.clear();
+        self.history = History {
+            enabled: self.history.enabled,
+            ..Default::default()
+        };
         self.client.token.clear();
         self.user = V::Null;
         self.page = Page::Login;
@@ -573,10 +642,21 @@ impl Desk {
         }
         self.modal = Some(d);
         self.error.clear();
-        clear(&self.arg, win, cx);
+        let initial = match d {
+            Dialog::Edit(mid) => st(find(&self.data.messages, mid), "text"),
+            Dialog::Search => self.history.query.clone(),
+            _ => String::new(),
+        };
+        self.arg.update(cx, |v, cx| v.set_value(initial, win, cx));
         if matches!(
             d,
-            Dialog::Community | Dialog::Join | Dialog::Channel | Dialog::Voice | Dialog::Friend
+            Dialog::Search
+                | Dialog::Edit(_)
+                | Dialog::Community
+                | Dialog::Join
+                | Dialog::Channel
+                | Dialog::Voice
+                | Dialog::Friend
         ) {
             focus(&self.arg, win, cx);
         }
@@ -586,12 +666,20 @@ impl Desk {
         if self.busy {
             return;
         }
+        self.save_draft(cx);
+        self.history.reset_view();
+        self.history.follow = true;
         self.rev += 1;
         self.pages.clear();
         self.error.clear();
         self.modal = None;
         self.file = None;
-        clear(&self.draft, win, cx);
+        let raw = self
+            .history
+            .drafts
+            .remove(&(server, target))
+            .unwrap_or_default();
+        self.draft.update(cx, |v, cx| v.set_value(raw, win, cx));
         if server != self.data.server {
             self.data.channels.clear();
             self.data.members.clear();
@@ -614,6 +702,21 @@ impl Desk {
                 json!({"op":"create_channel","kind":if self.modal==Some(Dialog::Voice){"voice"}else{"text"},"server":self.data.server,"name":a})
             }
             Some(Dialog::Friend) => json!({"op":"add_friend","name":a}),
+            Some(Dialog::Edit(mid)) => {
+                let mut req =
+                    Data::conversation(self.data.server, self.data.target, "edit_message");
+                req["id"] = json!(mid);
+                req["text"] = json!(a);
+                req
+            }
+            Some(Dialog::Search) => {
+                if a.chars().count() > 128 {
+                    self.error = "搜索内容最长 128 个字符".into();
+                    return;
+                }
+                self.view_history(a, None, cx);
+                return;
+            }
             Some(Dialog::Confirm(op, n)) => {
                 json!({"op":op,"server":self.data.server,"user":n,"channel":n,"id":n})
             }
@@ -634,6 +737,9 @@ impl Desk {
             return;
         }
         let mut req = Data::conversation(self.data.server, self.data.target, "send");
+        if let Some(parent) = &self.history.reply {
+            req["reply_to"] = json!(id(parent));
+        }
         match self.plugins.expand(&raw) {
             Ok(msg) => req["text"] = json!(msg),
             Err(e) => {
@@ -828,10 +934,25 @@ impl Desk {
                     .bg(rgb(TINT[index]))
                     .when(chosen, |s| s.border_2().border_color(rgb(MINT)))
                     .child(bold(initials(&name), 17., COLORS[index]))
+                    .relative()
+                    .when(unread(v) > 0, |b| {
+                        b.child(
+                            unread_badge(unread(v))
+                                .absolute()
+                                .right(px(-6.))
+                                .bottom(px(-4.)),
+                        )
+                    })
                     .tooltip(move |w, c| component::tooltip::Tooltip::new(name.clone()).build(w, c))
                     .on_click(cx.listener(move |s, _, w, cx| s.select(n, 0, w, cx))),
             );
         }
+        let direct = self
+            .data
+            .friends
+            .iter()
+            .map(|v| unread(v) + (v["status"] == "incoming") as i64)
+            .sum::<i64>();
         col()
             .w(px(76.))
             .h_full()
@@ -846,6 +967,15 @@ impl Desk {
                     .bg(rgb(MINT))
                     .rounded(px(14.))
                     .child(bars(BG))
+                    .relative()
+                    .when(direct > 0, |b| {
+                        b.child(
+                            unread_badge(direct)
+                                .absolute()
+                                .right(px(-6.))
+                                .bottom(px(-4.)),
+                        )
+                    })
                     .tooltip(|w, c| component::tooltip::Tooltip::new("好友与私信").build(w, c))
                     .on_click(cx.listener(|s, _, w, cx| s.select(0, 0, w, cx))),
             )
@@ -921,6 +1051,11 @@ impl Desk {
                             .when(selected, |s| s.bg(rgb(0x203832)))
                             .child(icon(glyph, 17., fg))
                             .child(bold(st(ch, "name"), 14., fg).truncate().flex_1())
+                            .when(unread(ch) > 0, |b| b.child(unread_badge(unread(ch))))
+                            .when(
+                                !selected && self.history.drafts.contains_key(&(server, n)),
+                                |b| b.child(icon("pencil", 13., MINT)),
+                            )
                             .on_click(cx.listener(move |s, _, w, cx| s.select(server, n, w, cx))),
                     );
                     if let Some(peers) = ch["participants"].as_array() {
@@ -982,6 +1117,11 @@ impl Desk {
                         .when(d.target == n, |s| s.bg(rgb(BUTTON)))
                         .child(self.avatar(n, 27.))
                         .child(text(st(f, "name"), 14., WHITE).truncate().flex_1())
+                        .when(unread(f) > 0, |b| b.child(unread_badge(unread(f))))
+                        .when(
+                            d.target != n && self.history.drafts.contains_key(&(0, n)),
+                            |b| b.child(icon("pencil", 13., MINT)),
+                        )
                         .on_click(cx.listener(move |s, _, w, cx| s.select(0, n, w, cx))),
                 );
             }
@@ -1110,7 +1250,8 @@ impl Desk {
                 .border_b_1()
                 .border_color(rgb(EDGE))
                 .child(self.avatar(n, 38.))
-                .child(bold(st(v, "name"), 15., WHITE).flex_1().truncate());
+                .child(bold(st(v, "name"), 15., WHITE).flex_1().truncate())
+                .when(unread(v) > 0, |b| b.child(unread_badge(unread(v))));
             line = match v["status"].as_str() {
                 Some("incoming") => {
                     line.child(chip(("accept", n as usize), "check", "接受申请").on_click(
@@ -1268,6 +1409,12 @@ impl Desk {
                 .on_click(cx.listener(move |s, _, w, cx| s.join_or_return(n, w, cx))),
             );
         }
+        if self.history.enabled && n > 0 {
+            head = head.child(
+                tool("search-history", "search", "搜索聊天记录  Ctrl+F")
+                    .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Search, w, cx))),
+            );
+        }
         if d.manager() && n != 0 {
             head = head.child(tool("delete-channel", "trash", "删除频道").on_click(
                 cx.listener(move |s, _, w, cx| s.open(Dialog::Confirm("delete_channel", n), w, cx)),
@@ -1289,6 +1436,7 @@ impl Desk {
                     cx.listener(move |s, _, _, cx| {
                         if !s.syncing && !s.busy {
                             s.pages.push(cursor);
+                            s.history.follow = true;
                             s.rev += 1;
                             s.sync(cx);
                             cx.notify();
@@ -1303,6 +1451,7 @@ impl Desk {
                             |s, _, _, cx| {
                                 if !s.syncing && !s.busy {
                                     s.pages.pop();
+                                    s.history.follow = true;
                                     s.rev += 1;
                                     s.sync(cx);
                                     cx.notify();
@@ -1314,10 +1463,7 @@ impl Desk {
                         chip("latest", "refresh-cw", "回到最新").on_click(cx.listener(
                             |s, _, _, cx| {
                                 if !s.busy {
-                                    s.pages.clear();
-                                    s.rev += 1;
-                                    s.sync(cx);
-                                    cx.notify();
+                                    s.view_history(String::new(), None, cx);
                                 }
                             },
                         )),
@@ -1325,7 +1471,27 @@ impl Desk {
             }
             log = log.child(paging);
         }
-        if d.messages.is_empty() && self.in_call() {
+        if d.messages.is_empty() && self.history.focus.is_some() {
+            log = log.child(text(
+                if self.syncing {
+                    "正在定位…"
+                } else {
+                    "这条消息已不可用"
+                },
+                14.,
+                SOFT,
+            ));
+        } else if d.messages.is_empty() && !self.history.query.is_empty() {
+            log = log.child(text(
+                if self.syncing {
+                    "正在查找…"
+                } else {
+                    "没有找到匹配的消息"
+                },
+                14.,
+                SOFT,
+            ));
+        } else if d.messages.is_empty() && self.in_call() {
             log = log.child(text("还没有消息，打个招呼吧", 13., SOFT));
         } else if d.messages.is_empty() && self.pages.is_empty() {
             log = log.child(
@@ -1370,26 +1536,37 @@ impl Desk {
                     )),
             );
         }
+        let compact = self.in_call();
         for message in &d.messages {
             let sender = message["sender"].as_i64().unwrap_or_default();
             let mid = id(message);
             let t = jiff::Timestamp::from_second(message["time"].as_i64().unwrap_or_default())
                 .map(|x| {
                     x.to_zoned(jiff::tz::TimeZone::system())
-                        .strftime("%m-%d %H:%M")
+                        .strftime(if compact { "%H:%M" } else { "%m-%d %H:%M" })
                         .to_string()
                 })
                 .unwrap_or_default();
             let mut body = col().flex_1().min_w_0().gap(px(5.)).child(
                 row()
-                    .gap(px(11.))
-                    .child(bold(
-                        st(message, "name"),
-                        14.,
-                        COLORS[(sender.saturating_sub(1) as usize) % 4],
-                    ))
-                    .child(text(t, 11., SOFT)),
+                    .min_w_0()
+                    .gap(px(if compact { 6. } else { 11. }))
+                    .child(
+                        bold(
+                            st(message, "name"),
+                            14.,
+                            COLORS[(sender.saturating_sub(1) as usize) % 4],
+                        )
+                        .truncate(),
+                    )
+                    .child(text(t, 11., SOFT).flex_shrink_0())
+                    .when(message["edited_at"].is_number(), |r| {
+                        r.child(text("已编辑", 11., SOFT).flex_shrink_0())
+                    }),
             );
+            if message["reply"].is_object() {
+                body = body.child(self.quotation(&message["reply"], cx));
+            }
             if !st(message, "text").is_empty() {
                 body = body.child(text(st(message, "text"), 15., 0xe3e6ec));
             }
@@ -1414,23 +1591,33 @@ impl Desk {
             log = log.child(
                 div()
                     .flex()
+                    .group("message-row")
                     .flex_shrink_0()
                     .gap(px(13.))
                     .child(self.avatar(sender, 39.))
                     .child(body)
-                    .when(sender == id(&self.user) || d.manager(), |r| {
-                        r.child(
-                            tool(("delete", mid as usize), "trash", "删除消息")
-                                .opacity(0.52)
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    s.open(Dialog::Confirm("delete_message", mid), w, cx)
-                                })),
-                        )
-                    }),
+                    .when(self.history.focus == Some(mid), |r| {
+                        r.bg(rgb(0x1c3431)).rounded(px(9.)).py(px(9.))
+                    })
+                    .child(self.message_actions(mid, cx)),
             );
         }
-        let mut area = col().flex_1().h_full().min_w_0().child(head).child(log);
+        let mut area = col().flex_1().h_full().min_w_0().child(head);
+        if !self.history.query.is_empty() || self.history.focus.is_some() {
+            area = area.child(self.history_banner(cx));
+        }
+        area = area.child(log);
+        if n > 0
+            && self.history.query.is_empty()
+            && self.history.focus.is_none()
+            && (!self.pages.is_empty() || (!self.at_bottom() && unread(channel) > 0))
+        {
+            area = area.child(self.jump_to_latest(unread(channel), cx));
+        }
         if n > 0 {
+            if let Some(parent) = &self.history.reply {
+                area = area.child(self.reply_bar(parent, cx));
+            }
             if let Some(f) = &self.file {
                 area = area.child(
                     row()
@@ -1535,6 +1722,17 @@ impl Desk {
             Dialog::Volume(_) => ("成员音量", "", ""),
             Dialog::Settings => ("设置与扩展", "", ""),
             Dialog::Emoji => ("插入表情", "", ""),
+            Dialog::Search => (
+                "搜索聊天记录",
+                "在当前会话中查找文字、发送者或文件名。",
+                "搜索",
+            ),
+            Dialog::Edit(_) => (
+                "编辑消息",
+                "修改后，引用这条消息的回复也会更新。",
+                "保存修改",
+            ),
+            Dialog::Message(_) => ("消息操作", "", ""),
             Dialog::Invite => (
                 "邀请成员",
                 "让朋友连接相同的服务器，在「加入社区」中填写下方邀请码。",
@@ -1745,6 +1943,8 @@ impl Desk {
                     }
                 }
             }
+            Dialog::Message(mid) => card = card.child(self.message_menu(mid, cx)),
+            Dialog::Search => card = card.child(field(&self.arg, "search", false)),
             Dialog::Confirm(..) => (),
             _ => card = card.child(field(&self.arg, "pencil", self.busy)),
         }
@@ -1807,7 +2007,12 @@ impl Render for Desk {
         if std::mem::take(&mut self.clear_inputs) {
             cx.defer_in(w, |s, w, cx| {
                 clear(&s.password, w, cx);
-                clear(&s.draft, w, cx);
+                let raw = s
+                    .history
+                    .drafts
+                    .remove(&(s.data.server, s.data.target))
+                    .unwrap_or_default();
+                s.draft.update(cx, |v, cx| v.set_value(raw, w, cx));
                 if s.page == Page::Login {
                     focus(&s.username, w, cx);
                 }
@@ -1815,6 +2020,10 @@ impl Render for Desk {
         }
         let home = self.page == Page::Home;
         let mut root = col()
+            .track_focus(&self.shortcuts)
+            .capture_key_down(
+                cx.listener(|s, event: &KeyDownEvent, w, cx| s.shortcut(event, w, cx)),
+            )
             .size_full()
             .relative()
             .font_family("Microsoft YaHei UI")
@@ -1830,7 +2039,7 @@ impl Render for Desk {
                             .pl(px(6.))
                             .child(icon("audio-lines", 17., MINT))
                             .child(text("4dm  社区", 12., WHITE))
-                            .child(badge("0.7", LIGHT, BUTTON)),
+                            .child(badge(env!("CARGO_PKG_VERSION"), LIGHT, BUTTON)),
                     ),
             );
         if home {
@@ -1846,7 +2055,7 @@ impl Render for Desk {
                 if self.show_chat && !expanded {
                     content = content.child(
                         div()
-                            .w(px(307.))
+                            .w(px(335.))
                             .flex_shrink_0()
                             .h_full()
                             .flex()

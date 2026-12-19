@@ -92,35 +92,6 @@ impl Channel {
 #[derive(Default)]
 pub(crate) struct Calls(Mutex<BTreeMap<i64, Channel>>);
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn signaling_budget_isolated_by_sender() {
-        let mut inbox = Inbox::default();
-        for id in 1..=128 {
-            assert!(inbox.enqueue(id, json!({"message":id}).to_string()));
-        }
-        for _ in 1..SENDER_LIMIT {
-            assert!(inbox.enqueue(1, "{}".into()));
-        }
-        assert!(!inbox.enqueue(1, "{}".into()));
-        assert!(inbox.enqueue(129, "{}".into()));
-        inbox.discard(&BTreeSet::from([1]));
-        let signals = inbox.drain();
-        assert_eq!(signals.len(), 128);
-        assert!(signals.iter().all(|msg| msg["from"] != 1));
-        assert_eq!(inbox.bytes, 0);
-        let data = " ".repeat(SIGNAL_LIMIT);
-        for id in 1..=(INBOX_LIMIT / (SIGNAL_LIMIT + SIGNAL_OVERHEAD)) {
-            assert!(inbox.enqueue(id as i64, data.clone()));
-        }
-        assert!(!inbox.enqueue(999, data.clone()));
-        inbox.discard(&BTreeSet::from([1]));
-        assert!(inbox.enqueue(999, data));
-    }
-}
-
 impl Calls {
     /// Only called after the database has authorized access to these channels.
     pub(crate) fn roster(&self, channels: &mut Value) {
@@ -246,5 +217,34 @@ impl Calls {
             }
             _ => json!({"error":"不支持的语音操作"}),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn signaling_budget_isolated_by_sender() {
+        let mut inbox = Inbox::default();
+        for id in 1..=128 {
+            assert!(inbox.enqueue(id, json!({"message":id}).to_string()));
+        }
+        for _ in 1..SENDER_LIMIT {
+            assert!(inbox.enqueue(1, "{}".into()));
+        }
+        assert!(!inbox.enqueue(1, "{}".into()));
+        assert!(inbox.enqueue(129, "{}".into()));
+        inbox.discard(&BTreeSet::from([1]));
+        let signals = inbox.drain();
+        assert_eq!(signals.len(), 128);
+        assert!(signals.iter().all(|msg| msg["from"] != 1));
+        assert_eq!(inbox.bytes, 0);
+        let data = " ".repeat(SIGNAL_LIMIT);
+        for id in 1..=(INBOX_LIMIT / (SIGNAL_LIMIT + SIGNAL_OVERHEAD)) {
+            assert!(inbox.enqueue(id as i64, data.clone()));
+        }
+        assert!(!inbox.enqueue(999, data.clone()));
+        inbox.discard(&BTreeSet::from([1]));
+        assert!(inbox.enqueue(999, data));
     }
 }
