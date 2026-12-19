@@ -1,12 +1,12 @@
-# Echo 扩展
+# 4dm 扩展
 
 ## 聊天命令
 
 在输入框中发送 `/roll 20` 掷骰，`/pick 苹果 梨` 随机选择，`/ready` 表示准备完毕，`/shrug 文字` 附加摊手表情。命令在发送者机器上转换成普通消息。未识别的命令原样发送给频道，例如机器人的 `/ping`。输入 `//roll` 可发送字面文本 `/roll`。
 
-将 examples/team.json 复制到 `%APPDATA%\EchoRoom\plugins\team.json` 并重新启动客户端。发送 `/team 3 桌游`，频道会收到「组队还差 3 人，一起玩 桌游 吗？」。
+将 examples/team.json 复制到 `%APPDATA%\4dm\plugins\team.json` 并重新启动客户端。发送 `/team 3 桌游`，频道会收到「组队还差 3 人，一起玩 桌游 吗？」。
 
-每个 UTF-8 JSON 文件声明一条命令。修改后重启 Echo 即可加载。
+每个 UTF-8 JSON 文件声明一条命令。修改后重启 4dm 即可加载。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -26,25 +26,25 @@
 
 ## 机器人
 
-examples/echo_bot.py 包含可导入的 EchoBot 客户端和示例机器人。需要 Python 3.10 或更高版本，仅用标准库。使用独立普通账号并按需授予社区权限。当前 RPC 使用明文 TCP，请仅在受信网络或加密隧道内运行。勿使用其他服务的密码。
+examples/fourdm_bot.py 包含可导入的 FourDmBot 客户端和示例机器人。需要 Python 3.10 或更高版本，仅用标准库。使用独立普通账号并按需授予社区权限。当前 RPC 使用明文 TCP，请仅在受信网络或加密隧道内运行。勿使用其他服务的密码。
 
 首次注册机器人的独立账号，按提示输入密码和社区邀请码。进入 examples 目录执行
 
 ```powershell
-python echo_bot.py --address 127.0.0.1:47830 --name EchoBot --register --join
+python fourdm_bot.py --address 127.0.0.1:47830 --name 4dmBot --register --join
 ```
 
 工具会列出可访问的文字频道编号。将下例中的 1 换成目标频道编号，后续启动省略注册参数。
 
 ```powershell
-python echo_bot.py --address 127.0.0.1:47830 --name EchoBot --channel 1
+python fourdm_bot.py --address 127.0.0.1:47830 --name 4dmBot --channel 1
 ```
 
-在该频道发送 `/ping` 或 `/bot`。机器人每秒读取新消息，忽略历史及自己的消息，按 Ctrl+C 注销并退出。可修改 reply 函数定义其他回复。无人值守时可通过环境变量 ECHO_BOT_PASSWORD 提供密码，避免将密码写入源码或命令行参数。
+在该频道发送 `/ping` 或 `/bot`。机器人每秒读取新消息，忽略历史及自己的消息，按 Ctrl+C 注销并退出。可修改 reply 函数定义其他回复。无人值守时可通过环境变量 FOURDM_BOT_PASSWORD 提供密码，避免将密码写入源码或命令行参数。
 
 ### 接口
 
-每个请求独立建立一次 TCP 连接。发送 ASCII 字节 ECH2 后紧跟操作字节 0x03，读取服务端返回的 ECH2，再发送 4 字节大端无符号长度和 UTF-8 JSON。响应使用同样的长度前缀。请求和响应各不超过 12 MiB。响应含 error 字段时 SDK 抛出 EchoError。
+每个请求独立建立一次 TCP 连接。发送 ASCII 字节 ECH2 后紧跟操作字节 0x03，读取服务端返回的 ECH2，再发送 4 字节大端无符号长度和 UTF-8 JSON。响应使用同样的长度前缀。请求和响应各不超过 12 MiB。响应含 error 字段时 SDK 抛出 FourDmError。
 
 | SDK 方法 | 服务操作 |
 | --- | --- |

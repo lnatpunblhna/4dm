@@ -1,9 +1,13 @@
 [package]
 license = "MIT"
 repository = "https://github.com/lnatpunblhna/4dm"
-name = "echo-server"
+name = "fourdm-server"
 version = "0.7.0"
 edition = "2024"
+
+[[bin]]
+name = "4dm-server"
+path = "src/main.rs"
 
 [dependencies]
 uuid = { version = "1", features = ["v4"] }

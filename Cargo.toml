@@ -1,9 +1,13 @@
 [package]
 license = "MIT"
 repository = "https://github.com/lnatpunblhna/4dm"
-name = "echo-room"
+name = "fourdm"
 version = "0.7.0"
 edition = "2024"
+
+[[bin]]
+name = "4dm"
+path = "src/main.rs"
 
 [workspace]
 members = ["server", "extensions"]
@@ -11,14 +15,14 @@ resolver = "3"
 exclude = ["native-rtc","native-screen","native-audio"]
 
 [dependencies]
-echo-server = { path = "server" }
-echo-extensions = { path = "extensions" }
+fourdm-server = { path = "server" }
+fourdm-extensions = { path = "extensions" }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 base64 = "0.22"
-echo-audio = {path="native-audio"}
-echo-screen = {path="native-screen"}
-echo-rtc = {path="native-rtc"}
+fourdm-audio = {path="native-audio"}
+fourdm-screen = {path="native-screen"}
+fourdm-rtc = {path="native-rtc"}
 gpui-kit = "1"
 cpal = "0.16"
 image = {version="0.25", default-features=false, features=["jpeg","png"]}
@@ -31,7 +35,7 @@ jiff = "0.2"
 [profile.dev.package.image]
 opt-level = 2
 
-[profile.dev.package.echo-room]
+[profile.dev.package.fourdm]
 opt-level = 1
 
 [profile.dev]
@@ -44,11 +48,11 @@ opt-level = 3
 
 [profile.dev.package.opus1]
 opt-level = 3
-[profile.dev.package.echo-audio]
+[profile.dev.package.fourdm-audio]
 opt-level = 3
-[profile.dev.package.echo-rtc]
+[profile.dev.package.fourdm-rtc]
 opt-level = 3
-[profile.dev.package.echo-screen]
+[profile.dev.package.fourdm-screen]
 opt-level = 3
 [profile.dev.package.str0m]
 opt-level = 3

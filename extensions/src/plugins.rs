@@ -33,7 +33,12 @@ impl Plugins {
     /// Load local user manifests. If validation fails, no partial plugin set is installed.
     pub fn load() -> Result<Self, String> {
         let base = env::var_os("APPDATA").ok_or("无法读取 APPDATA")?;
-        Self::from_dir(&Path::new(&base).join("EchoRoom/plugins"))
+        let current = Path::new(&base).join("4dm/plugins");
+        if current.try_exists().map_err(|e| e.to_string())? {
+            Self::from_dir(&current)
+        } else {
+            Self::from_dir(&Path::new(&base).join("EchoRoom/plugins"))
+        }
     }
 
     pub fn from_dir(dir: &Path) -> Result<Self, String> {
@@ -232,7 +237,7 @@ mod tests {
     }
     #[test]
     fn file_install_disable_reject_unknown() {
-        let dir = env::temp_dir().join(format!("echo-plugins-{}", rand::random::<u64>()));
+        let dir = env::temp_dir().join(format!("4dm-plugins-{}", rand::random::<u64>()));
         fs::create_dir(&dir).unwrap();
         let file = dir.join("local.json");
         fs::write(&file, include_str!("../examples/team.json")).unwrap();

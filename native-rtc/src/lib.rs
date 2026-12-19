@@ -1,4 +1,4 @@
-//! Echo's browser-free WebRTC mesh transport.
+//! 4dm's browser-free WebRTC mesh transport.
 //!
 //! One independent ICE/DTLS/SCTP association per pair, three negotiated-in-band
 //! data channels per association. Opus and call state never sit in the video
@@ -30,6 +30,7 @@ const SCREEN: u8 = 2;
 const STATE: u8 = 3;
 const CHUNK: usize = 8192;
 const MAX_FRAME: usize = 2 * 1024 * 1024;
+// Wire identifiers used by existing 0.7 peers, independent of the display name.
 const LABELS: [&str; 3] = ["echo/opus", "echo/screen", "echo/state"];
 
 #[derive(Debug)]
@@ -136,7 +137,7 @@ impl Session {
             epoch: 0,
         };
         thread::Builder::new()
-            .name("Echo WebRTC".into())
+            .name("4dm WebRTC".into())
             .spawn(move || worker.run())?;
         Ok(Self {
             me,

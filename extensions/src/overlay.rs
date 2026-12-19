@@ -19,7 +19,7 @@ const REFRESH: u32 = WM_APP + 7;
 const TOGGLE: i32 = 1;
 const MOVE: i32 = 2;
 const ROWS: usize = 4;
-const CLASS: *const u16 = w!("EchoRoom.Overlay.0.7");
+const CLASS: *const u16 = w!("4dm.Overlay.0.7");
 const WIDTH: i32 = 350;
 const MINT: u32 = 0x69ebbe;
 const MUTED: u32 = 0xa8b0be;
@@ -67,7 +67,7 @@ impl Overlay {
         let shared = latest.clone();
         let (ready, rx) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
-            .name("echo-overlay".into())
+            .name("4dm-overlay".into())
             .spawn(move || unsafe {
                 let hwnd = match create() {
                     Ok(hwnd) => hwnd,
@@ -168,7 +168,7 @@ unsafe fn create() -> Result<HWND, String> {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
             CLASS,
-            w!("Echo 游戏浮窗"),
+            w!("4dm 游戏浮窗"),
             WS_POPUP,
             0,
             0,
@@ -314,7 +314,7 @@ unsafe fn paint(hwnd: HWND, panel: &Panel) {
             SelectObject(dc, old);
             DeleteObject(font);
         };
-        label("Echo", 49, 10, 16, MINT, true);
+        label("4dm", 49, 10, 16, MINT, true);
         label(&panel.title, 101, 10, 14, 0xf1f5fa, true);
         if panel.lines.is_empty() {
             label("等待新消息…", 16, 50, 13, MUTED, false);
@@ -359,7 +359,7 @@ mod tests {
         use std::time::Duration;
         let overlay = Overlay::start().unwrap();
         let hwnd = overlay.hwnd as HWND;
-        overlay.update("测试频道", &["Echo · 语音通话".into(), "消息预览".into()]);
+        overlay.update("测试频道", &["4dm · 语音通话".into(), "消息预览".into()]);
         let wait = || thread::sleep(Duration::from_millis(180));
         wait();
         unsafe {

@@ -1,9 +1,9 @@
 //! Native call orchestration. Keep network round trips off the media and UI threads.
 use crate::settings::Sound;
 use crate::{Picture, client::Client, picture};
-use echo_audio::Audio;
-use echo_rtc::{Event, Session};
-use echo_screen::{Capture, Decoder};
+use fourdm_audio::Audio;
+use fourdm_rtc::{Event, Session};
+use fourdm_screen::{Capture, Decoder};
 use serde_json::{Value as V, json};
 use std::{
     collections::BTreeMap,
@@ -102,7 +102,7 @@ impl Call {
             latest: latest.clone(),
         };
         thread::Builder::new()
-            .name("Echo media".into())
+            .name("4dm media".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let result = setup.run();
@@ -286,7 +286,7 @@ impl Job {
         let mut last_publish = Instant::now();
         let mut stamp = Instant::now();
         let mut frames = 0;
-        let h264 = echo_screen::h264_available();
+        let h264 = fourdm_screen::h264_available();
 
         let mut previous = Vec::new();
         while !self.stop.load(Ordering::Acquire) {
@@ -666,7 +666,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let closed = stop.clone();
-        let server = echo_server::Server::open(std::path::Path::new(":memory:")).unwrap();
+        let server = fourdm_server::Server::open(std::path::Path::new(":memory:")).unwrap();
         let worker = thread::spawn(move || {
             for socket in listener.incoming() {
                 if closed.load(Ordering::Acquire) {

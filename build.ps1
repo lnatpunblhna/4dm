@@ -1,14 +1,14 @@
 [CmdletBinding()]
 param(
-    [string] $ServerAddress = $env:ECHO_SERVER_ADDR,
+    [string] $ServerAddress = $env:FOURDM_SERVER_ADDR,
     [switch] $Release,
     [string] $OutputDirectory = "dist"
 )
 $ErrorActionPreference = "Stop"
-$previous = $env:ECHO_SERVER_ADDR
+$previous = $env:FOURDM_SERVER_ADDR
 Push-Location $PSScriptRoot
 try {
-    $env:ECHO_SERVER_ADDR = ([string]$ServerAddress).Trim()
+    $env:FOURDM_SERVER_ADDR = ([string]$ServerAddress).Trim()
     $cargo = (Get-Command cargo -ErrorAction SilentlyContinue).Source
     if (!$cargo) { $cargo = "$HOME\.cargo\bin\cargo.exe" }
     $buildArgs = @("build","--workspace","--locked")
@@ -21,15 +21,15 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed." }
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
     New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
-    Copy-Item -LiteralPath "$target/$profile/echo-room.exe" -Destination "$OutputDirectory/Echo.exe" -Force
-    Copy-Item -LiteralPath "$target/$profile/echo-server.exe" -Destination "$OutputDirectory/EchoServer.exe" -Force
+    Copy-Item -LiteralPath "$target/$profile/4dm.exe" -Destination "$OutputDirectory/4dm.exe" -Force
+    Copy-Item -LiteralPath "$target/$profile/4dm-server.exe" -Destination "$OutputDirectory/4dmServer.exe" -Force
     # Only ship the named files. An existing server may keep its database here.
     $assets = @(
         "README.md", "LICENSE", "LICENSE-LUCIDE", "native-audio/LICENSE-AUDIO",
         "docs/images/native-call.png", "docs/images/audio.png",
         "server/docs/backend.md", "native-rtc/README.md", "native-screen/README.md",
         "native-audio/README.md", "extensions/README.md",
-        "extensions/examples/team.json", "extensions/examples/echo_bot.py"
+        "extensions/examples/team.json", "extensions/examples/fourdm_bot.py"
     )
     $destination = (Resolve-Path -LiteralPath $OutputDirectory).ProviderPath
     foreach ($file in $assets) {
@@ -39,11 +39,11 @@ try {
     }
     $ffmpegFiles = @(& "$PSScriptRoot/package-ffmpeg.ps1" -Destination $destination)
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $archive = Join-Path $destination "Echo-Windows-x64.zip"
+    $archive = Join-Path $destination "4dm-Windows-x64.zip"
     $temp = "$archive.$PID.tmp"
     $zip = [System.IO.Compression.ZipFile]::Open($temp, 'Create')
     try {
-        foreach ($file in (@("Echo.exe", "EchoServer.exe") + $assets + $ffmpegFiles)) {
+        foreach ($file in (@("4dm.exe", "4dmServer.exe") + $assets + $ffmpegFiles)) {
             [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $zip, (Join-Path $destination $file), $file, 'Fastest')
         }
@@ -51,8 +51,8 @@ try {
         $zip.Dispose()
     }
     Move-Item -LiteralPath $temp -Destination $archive -Force
-    Write-Host "Built Echo and EchoServer in $OutputDirectory"
+    Write-Host "Built 4dm and 4dmServer in $OutputDirectory"
 } finally {
-    $env:ECHO_SERVER_ADDR = $previous
+    $env:FOURDM_SERVER_ADDR = $previous
     Pop-Location
 }

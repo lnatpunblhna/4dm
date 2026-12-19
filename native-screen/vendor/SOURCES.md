@@ -1,6 +1,6 @@
 # FFmpeg 9.1 for Windows x64
 
-Echo launches the unmodified standalone FFmpeg executable as a separate process.
+4dm launches the unmodified standalone FFmpeg executable as a separate process.
 Copyright © 2000–2026 the FFmpeg developers. This static Essentials build is
 licensed under the GNU General Public License, version 3. See [LICENSE](LICENSE)
 for the full terms, including the disclaimer of warranty.

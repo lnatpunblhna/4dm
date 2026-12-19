@@ -475,17 +475,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "echo-rtc"
-version = "0.7.0"
-dependencies = [
- "if-addrs",
- "mio",
- "serde_json",
- "socket2",
- "str0m",
-]
-
-[[package]]
 name = "elliptic-curve"
 version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -540,6 +529,17 @@ name = "flagset"
 version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
+
+[[package]]
+name = "fourdm-rtc"
+version = "0.7.0"
+dependencies = [
+ "if-addrs",
+ "mio",
+ "serde_json",
+ "socket2",
+ "str0m",
+]
 
 [[package]]
 name = "getrandom"

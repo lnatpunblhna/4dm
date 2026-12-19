@@ -4,14 +4,26 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const PRESET: &str = match option_env!("ECHO_SERVER_ADDR") {
+const PRESET: &str = match option_env!("FOURDM_SERVER_ADDR") {
     Some(addr) => addr,
-    None => "",
+    None => match option_env!("ECHO_SERVER_ADDR") {
+        Some(addr) => addr,
+        None => "",
+    },
 };
 
-fn location() -> io::Result<PathBuf> {
-    let root = env::var_os("APPDATA").ok_or(io::ErrorKind::NotFound)?;
-    Ok(PathBuf::from(root).join("EchoRoom").join("server.txt"))
+fn profile() -> io::Result<PathBuf> {
+    env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .ok_or(io::ErrorKind::NotFound.into())
+}
+fn read_setting(root: &Path, name: &str) -> io::Result<String> {
+    match fs::read_to_string(root.join("4dm").join(name)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::read_to_string(root.join("EchoRoom").join(name))
+        }
+        result => result,
+    }
 }
 fn choose(saved: Option<String>, preset: &str) -> (String, bool) {
     if let Some(s) = saved
@@ -24,7 +36,7 @@ fn choose(saved: Option<String>, preset: &str) -> (String, bool) {
 }
 pub fn load() -> (String, bool) {
     choose(
-        location().ok().and_then(|p| fs::read_to_string(p).ok()),
+        profile().and_then(|p| read_setting(&p, "server.txt")).ok(),
         PRESET,
     )
 }
@@ -35,7 +47,7 @@ fn save_at(path: &Path, addr: &str) -> io::Result<()> {
     fs::rename(temp, path)
 }
 pub fn save(addr: &str) -> io::Result<()> {
-    save_at(&location()?, addr)
+    save_at(&profile()?.join("4dm/server.txt"), addr)
 }
 
 // Never restore microphone or loopback capture on launch.
@@ -67,14 +79,14 @@ impl Sound {
         sound
     }
     pub fn load() -> Self {
-        location()
-            .and_then(|p| fs::read_to_string(p.with_file_name("audio.json")))
+        profile()
+            .and_then(|p| read_setting(&p, "audio.json"))
             .map(|s| Self::parse(&s))
             .unwrap_or_default()
     }
     pub fn save(&self) -> io::Result<()> {
         save_at(
-            &location()?.with_file_name("audio.json"),
+            &profile()?.join("4dm/audio.json"),
             &serde_json::to_string_pretty(self)?,
         )
     }
@@ -83,6 +95,19 @@ impl Sound {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_preferences_are_read_per_file_without_overwriting_them() {
+        let root = env::temp_dir().join(format!("4dm-{}", uuid::Uuid::new_v4()));
+        let old = root.join("EchoRoom/server.txt");
+        save_at(&old, "old:123").unwrap();
+        save_at(&root.join("EchoRoom/audio.json"), "{}").unwrap();
+        assert_eq!(read_setting(&root, "server.txt").unwrap(), "old:123");
+        save_at(&root.join("4dm/server.txt"), "new:456").unwrap();
+        assert_eq!(read_setting(&root, "server.txt").unwrap(), "new:456");
+        assert_eq!(read_setting(&root, "audio.json").unwrap(), "{}");
+        assert_eq!(fs::read_to_string(old).unwrap(), "old:123");
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn sound_preferences_preserve_unicode_and_bound_values() {
         let mut sound = Sound::parse(r#"{"input":"耳机","volumes":[0,155,450],"quality":999}"#);
@@ -100,7 +125,7 @@ mod tests {
             choose(None, " chat.local:47830 "),
             ("chat.local:47830".into(), false)
         );
-        let path = env::temp_dir().join(format!("echo-{}.txt", uuid::Uuid::new_v4()));
+        let path = env::temp_dir().join(format!("4dm-{}.txt", uuid::Uuid::new_v4()));
         save_at(&path, "old:47830").unwrap();
         save_at(&path, "new:47830").unwrap();
         assert_eq!(

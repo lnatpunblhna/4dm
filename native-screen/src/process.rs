@@ -12,7 +12,10 @@ use windows_sys::Win32::System::JobObjects::*;
 
 /// Resolve a specific executable rather than inheriting the Windows current-directory search order.
 pub fn binary() -> Option<PathBuf> {
-    if let Some(p) = env::var_os("ECHO_FFMPEG").map(PathBuf::from) {
+    if let Some(p) = env::var_os("FOURDM_FFMPEG")
+        .or_else(|| env::var_os("ECHO_FFMPEG"))
+        .map(PathBuf::from)
+    {
         return (p.is_absolute() && p.is_file()).then_some(p);
     }
     if let Some(dir) = env::current_exe()

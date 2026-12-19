@@ -1,4 +1,4 @@
-"""Echo v0.7 bot client. Python 3.10+, standard library, trusted networks only."""
+"""4dm v0.7 bot client. Python 3.10+, standard library, trusted networks only."""
 from __future__ import annotations
 
 import argparse
@@ -12,7 +12,7 @@ import time
 MAX_BYTES = 12 * 1024 * 1024
 
 
-class EchoError(Exception):
+class FourDmError(Exception):
     pass
 
 
@@ -21,12 +21,12 @@ def read_exact(stream: socket.socket, size: int) -> bytes:
     while len(data) < size:
         chunk = stream.recv(size - len(data))
         if not chunk:
-            raise EchoError("服务器提前断开连接")
+            raise FourDmError("服务器提前断开连接")
         data.extend(chunk)
     return bytes(data)
 
 
-class EchoBot:
+class FourDmBot:
     def __init__(self, address: str):
         host, port = address.rsplit(":", 1)
         self.address = (host.strip("[]"), int(port))
@@ -38,20 +38,20 @@ class EchoBot:
             fields["token"] = self.token
         data = json.dumps({"op": op, **fields}, ensure_ascii=False).encode("utf-8")
         if not 0 < len(data) <= MAX_BYTES:
-            raise EchoError("请求超出 12 MiB 限制")
+            raise FourDmError("请求超出 12 MiB 限制")
         with socket.create_connection(self.address, timeout=15) as stream:
             stream.sendall(b"ECH2\x03")
             if read_exact(stream, 4) != b"ECH2":
-                raise EchoError("无法识别 Echo 协议")
+                raise FourDmError("无法识别 4dm 协议")
             stream.sendall(struct.pack(">I", len(data)) + data)
             size, = struct.unpack(">I", read_exact(stream, 4))
             if not 0 < size <= MAX_BYTES:
-                raise EchoError("响应大小无效")
+                raise FourDmError("响应大小无效")
             result = json.loads(read_exact(stream, size))
         if not isinstance(result, dict):
-            raise EchoError("无法识别服务器响应")
+            raise FourDmError("无法识别服务器响应")
         if "error" in result:
-            raise EchoError(result["error"])
+            raise FourDmError(result["error"])
         return result
 
     def login(self, name: str, password: str, *, register=False) -> None:
@@ -98,15 +98,15 @@ def reply(text: str) -> str | None:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Echo 示例机器人")
+    parser = argparse.ArgumentParser(description="4dm 示例机器人")
     parser.add_argument("--address", default="127.0.0.1:47830")
-    parser.add_argument("--name", default="EchoBot")
+    parser.add_argument("--name", default="4dmBot")
     parser.add_argument("--register", action="store_true", help="首次注册独立机器人账号")
     parser.add_argument("--join", action="store_true", help="交互输入社区邀请码")
     parser.add_argument("--channel", type=int, help="监听的文字频道编号，省略时列出频道")
     args = parser.parse_args()
-    bot = EchoBot(args.address)
-    bot.login(args.name, os.getenv("ECHO_BOT_PASSWORD") or getpass.getpass("机器人密码: "),
+    bot = FourDmBot(args.address)
+    bot.login(args.name, os.getenv("FOURDM_BOT_PASSWORD") or os.getenv("ECHO_BOT_PASSWORD") or getpass.getpass("机器人密码: "),
               register=args.register)
     try:
         if args.join:
@@ -122,7 +122,7 @@ def main():
             print("再次运行并传入 --channel 编号 来监听一个频道。")
             return
         if args.channel not in channels:
-            raise EchoError("请用 --join 加入社区，再选择有效的文字频道。")
+            raise FourDmError("请用 --join 加入社区，再选择有效的文字频道。")
         print(f"监听 {channels[args.channel]}，按 Ctrl+C 退出。")
         for item in bot.watch(args.channel):
             response = reply(item["text"])
@@ -137,5 +137,5 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         pass
-    except (OSError, ValueError, EchoError) as error:
+    except (OSError, ValueError, FourDmError) as error:
         raise SystemExit(str(error))

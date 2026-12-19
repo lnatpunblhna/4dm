@@ -63,7 +63,7 @@ struct Message {
     text: String,
     time: String,
 }
-struct Echo {
+struct ClassicRoom {
     address: Entity<InputState>,
     endpoint: Option<String>,
     checking: Option<(String, mpsc::Receiver<std::io::Result<()>>)>,
@@ -95,7 +95,7 @@ struct Echo {
     mixer: media::Mixer,
     speaking: Arc<AtomicBool>,
 }
-impl Echo {
+impl ClassicRoom {
     fn new(win: &mut Window, cx: &mut Context<Self>) -> Self {
         let sheet = image::load_from_memory(include_bytes!("../assets/avatars.png")).unwrap();
         let side = sheet.width() / 2;
@@ -416,7 +416,7 @@ impl Echo {
                     use std::io::ErrorKind::*;
                     self.error = Some(match e.kind() {
                         InvalidInput => "请使用 主机名:端口 或 IP:端口 格式。",
-                        InvalidData | UnexpectedEof => "未识别到 Echo 服务，请检查端口和版本。",
+                        InvalidData | UnexpectedEof => "未识别到 4dm 服务，请检查端口和版本。",
                         ResourceBusy => "服务器繁忙，请稍后重试。",
                         _ => "连接失败，请检查地址并确认服务端已启动。",
                     });
@@ -589,13 +589,13 @@ fn main() {
             };
             if std::env::args().any(|a| a == "--classic") {
                 gpui_kit::open_window(options, cx, |win, cx| {
-                    win.set_window_title("Echo · 经典房间");
-                    cx.new(|cx| Echo::new(win, cx))
+                    win.set_window_title("4dm · 经典房间");
+                    cx.new(|cx| ClassicRoom::new(win, cx))
                 })
                 .detach_and_log_err(cx);
             } else {
                 gpui_kit::open_window(options, cx, |win, cx| {
-                    win.set_window_title("Echo · 社区");
+                    win.set_window_title("4dm · 社区");
                     cx.new(|cx| ui::desk::Desk::new(win, cx))
                 })
                 .detach_and_log_err(cx);

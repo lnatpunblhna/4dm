@@ -1778,77 +1778,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "echo-audio"
-version = "0.7.0"
-dependencies = [
- "cpal",
- "opus1",
- "sonora",
-]
-
-[[package]]
-name = "echo-extensions"
-version = "0.7.0"
-dependencies = [
- "rand 0.9.5",
- "serde",
- "serde_json",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "echo-room"
-version = "0.7.0"
-dependencies = [
- "base64 0.22.1",
- "cpal",
- "echo-audio",
- "echo-extensions",
- "echo-rtc",
- "echo-screen",
- "echo-server",
- "gpui-kit",
- "image",
- "jiff 0.2.46",
- "rust-embed",
- "serde",
- "serde_json",
- "uuid",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "echo-rtc"
-version = "0.7.0"
-dependencies = [
- "if-addrs",
- "mio",
- "serde_json",
- "socket2",
- "str0m",
-]
-
-[[package]]
-name = "echo-screen"
-version = "0.7.0"
-dependencies = [
- "image",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "echo-server"
-version = "0.7.0"
-dependencies = [
- "argon2",
- "base64 0.22.1",
- "rusqlite",
- "serde_json",
- "sha2 0.10.9",
- "uuid",
-]
-
-[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2292,6 +2221,77 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fourdm"
+version = "0.7.0"
+dependencies = [
+ "base64 0.22.1",
+ "cpal",
+ "fourdm-audio",
+ "fourdm-extensions",
+ "fourdm-rtc",
+ "fourdm-screen",
+ "fourdm-server",
+ "gpui-kit",
+ "image",
+ "jiff 0.2.46",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "fourdm-audio"
+version = "0.7.0"
+dependencies = [
+ "cpal",
+ "opus1",
+ "sonora",
+]
+
+[[package]]
+name = "fourdm-extensions"
+version = "0.7.0"
+dependencies = [
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "fourdm-rtc"
+version = "0.7.0"
+dependencies = [
+ "if-addrs",
+ "mio",
+ "serde_json",
+ "socket2",
+ "str0m",
+]
+
+[[package]]
+name = "fourdm-screen"
+version = "0.7.0"
+dependencies = [
+ "image",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "fourdm-server"
+version = "0.7.0"
+dependencies = [
+ "argon2",
+ "base64 0.22.1",
+ "rusqlite",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
 ]
 
 [[package]]

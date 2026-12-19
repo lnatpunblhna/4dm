@@ -609,7 +609,7 @@ mod tests {
     #[test]
     fn no_external_codec() {
         assert!(!supports_decoder(None));
-        if std::env::var_os("ECHO_FFMPEG").is_some() && binary().is_none() {
+        if std::env::var_os("FOURDM_FFMPEG").is_some() && binary().is_none() {
             assert!(!h264_available());
         }
     }

@@ -1,6 +1,6 @@
 //! End-to-end tests use an isolated loopback listener and a fresh DB per test.
-use echo_server::Server;
-use echo_server::protocol::{self, Packet};
+use fourdm_server::Server;
+use fourdm_server::protocol::{self, Packet};
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
@@ -17,7 +17,7 @@ use std::{
 struct Database(PathBuf);
 impl Database {
     fn new() -> Self {
-        Self(std::env::temp_dir().join(format!("echo-{}.sqlite3", uuid::Uuid::new_v4())))
+        Self(std::env::temp_dir().join(format!("4dm-{}.sqlite3", uuid::Uuid::new_v4())))
     }
 }
 impl Drop for Database {

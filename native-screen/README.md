@@ -1,4 +1,4 @@
-# Echo Windows 屏幕共享
+# 4dm Windows 屏幕共享
 
 调用 `Capture::start` 或 `Capture::fallback` 会开始采集整个主显示器。仅在用户同意共享后调用，停止共享时释放 `Capture`。画面可能包含通知和其他窗口。模块仅提供视频，语音由通话层传输。
 
@@ -11,9 +11,9 @@
 
 ## 内置 FFmpeg
 
-完整解压 Windows x64 发布包后，保留 `Echo.exe` 旁的 `ffmpeg` 目录即可。客户端使用其中的 `ffmpeg/bin/ffmpeg.exe`，无需联网下载、单独安装或修改 PATH。
+完整解压 Windows x64 发布包后，保留 `4dm.exe` 旁的 `ffmpeg` 目录即可。客户端使用其中的 `ffmpeg/bin/ffmpeg.exe`，无需联网下载、单独安装或修改 PATH。
 
-调试时可用 `ECHO_FFMPEG` 指定受信任的 `ffmpeg.exe` 绝对路径。该变量会覆盖内置版本，设置错误会使 H.264 不可用。未指定时依次查找客户端目录中的 `ffmpeg/bin/ffmpeg.exe`、`ffmpeg.exe` 和 PATH 中的绝对路径。
+调试时可用 `FOURDM_FFMPEG` 指定受信任的 `ffmpeg.exe` 绝对路径。该变量会覆盖内置版本，设置错误会使 H.264 不可用。未指定时依次查找客户端目录中的 `ffmpeg/bin/ffmpeg.exe`、`ffmpeg.exe` 和 PATH 中的绝对路径。
 
 ## 构建与再分发
 

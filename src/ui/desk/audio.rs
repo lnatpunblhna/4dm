@@ -6,7 +6,7 @@ pub(super) struct Panel {
     pub prefs: settings::Sound,
     pub sliders: [Entity<SliderState>; 4],
     pub peers: BTreeMap<Id, u16>,
-    devices: echo_audio::Devices,
+    devices: fourdm_audio::Devices,
     scanning: bool,
 }
 impl Panel {
@@ -71,7 +71,7 @@ impl Desk {
         self.audio.scanning = true;
         let task = cx
             .background_executor()
-            .spawn(async { echo_audio::devices() });
+            .spawn(async { fourdm_audio::devices() });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |s, cx| {

@@ -73,7 +73,7 @@ fn bars(color: u32) -> Div {
         [7., 15., 21., 12., 6.].map(|h| div().bg(rgb(color)).w(px(3.)).h(px(h)).rounded_full()),
     )
 }
-impl Echo {
+impl ClassicRoom {
     fn avatar(&self, i: usize, d: f32) -> impl IntoElement + use<> {
         img(self.avatars[i % self.avatars.len()].clone())
             .size(px(d))
@@ -205,7 +205,7 @@ impl Echo {
                             .bg(rgb(MINT))
                             .child(bars(0x122922)),
                     )
-                    .child(bold("Echo", 23., WHITE).font_weight(FontWeight::BOLD)),
+                    .child(bold("4dm", 23., WHITE).font_weight(FontWeight::BOLD)),
             )
             .child(
                 list.id("room-members")
@@ -852,7 +852,7 @@ impl Echo {
     }
 }
 
-impl Render for Echo {
+impl Render for ClassicRoom {
     fn render(&mut self, win: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let small = win.viewport_size().height < px(760.);
         let wide = win.viewport_size().width >= px(1150.);
@@ -889,7 +889,7 @@ impl Render for Echo {
                             .gap(px(10.))
                             .pl(px(5.))
                             .child(icon("audio-lines", 16., MINT))
-                            .child(text("Echo  语音空间", 12., LIGHT))
+                            .child(text("4dm  语音空间", 12., LIGHT))
                             .when(self.joined && self.room.is_none(), |r| {
                                 r.child(badge("演示模式", LIGHT, BUTTON))
                             }),
@@ -941,7 +941,7 @@ fn field(state: &Entity<InputState>, glyph: &str, busy: bool) -> Div {
         .child(icon(glyph, 19., SOFT))
         .child(fill().child(Input::new(state).appearance(false).readonly(busy)))
 }
-impl Echo {
+impl ClassicRoom {
     fn entry(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.checking.is_some() || self.connecting.is_some();
         let mut form = col().w(px(372.)).gap(px(16.));
@@ -1032,7 +1032,7 @@ impl Echo {
                         .gap(px(8.))
                         .mb(px(19.))
                         .child(bold("连接服务器", 29., WHITE))
-                        .child(text("输入 Echo 服务端地址，进入语音大厅。", 15., LIGHT)),
+                        .child(text("输入 4dm 服务端地址，进入语音大厅。", 15., LIGHT)),
                 )
                 .child(
                     col()

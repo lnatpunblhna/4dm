@@ -1,4 +1,4 @@
-# Echo 原生音频
+# 4dm 原生音频
 
 Windows 客户端通过 CPAL 使用 WASAPI。Opus 编解码器 `opus1` 和音频处理库 `sonora` 随程序一起编译，无需安装浏览器、FFmpeg 或单独的 Opus DLL。主要音频依赖的许可见 [LICENSE-AUDIO](LICENSE-AUDIO)。
 

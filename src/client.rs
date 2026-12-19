@@ -32,7 +32,7 @@ impl Client {
         let reply = self.request(req).map_err(|e| match e.kind() {
             io::ErrorKind::InvalidInput => "请使用 IP:端口 或 域名:端口 格式".to_owned(),
             io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
-                "服务端版本不兼容，请使用 Echo 0.7".to_owned()
+                "服务端版本不兼容，请使用 4dm 0.7".to_owned()
             }
             _ => format!("连接失败，请检查服务端与网络 ({})", e.kind()),
         })?;

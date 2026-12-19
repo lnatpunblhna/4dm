@@ -63,7 +63,7 @@ $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPat
 $binary = Join-Path $output $exe
 [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($binary))
 if (!(Test-Path -LiteralPath $binary -PathType Leaf) -or (Get-FileHash -LiteralPath $binary).Hash -ne $exeHash) {
-    $stage = Join-Path ([System.IO.Path]::GetTempPath()) ("echo-ffmpeg-" + [guid]::NewGuid().ToString("N"))
+    $stage = Join-Path ([System.IO.Path]::GetTempPath()) ("4dm-ffmpeg-" + [guid]::NewGuid().ToString("N"))
     $member = "ffmpeg-9.1-essentials_build/bin/ffmpeg.exe"
     $extracted = Join-Path $stage "ffmpeg.exe"
     [void][System.IO.Directory]::CreateDirectory($stage)

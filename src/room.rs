@@ -1,4 +1,4 @@
-pub use echo_server::protocol::*;
+pub use fourdm_server::protocol::*;
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, TcpStream, ToSocketAddrs},
@@ -112,7 +112,7 @@ impl Room {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use echo_server::Server;
+    use fourdm_server::Server;
     use std::{net::TcpListener, time::Duration};
     struct TestServer(String, Option<mpsc::Sender<()>>);
     impl TestServer {
@@ -142,7 +142,7 @@ mod tests {
         room.rx.recv_timeout(Duration::from_secs(2)).unwrap()
     }
     #[test]
-    fn check_needs_echo_handshake() {
+    fn check_needs_server_handshake() {
         for addr in [
             "",
             "localhost",

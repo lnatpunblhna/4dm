@@ -4,7 +4,7 @@ use super::*;
 use crate::call::Command;
 use crate::{call::Call, client::Client};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use echo_extensions::{Overlay, Plugins};
+use fourdm_extensions::{Overlay, Plugins};
 use serde_json::{Value as V, json};
 use std::path::PathBuf;
 
@@ -396,7 +396,7 @@ impl Desk {
                                     format!("{} · {} 人 | {}", name, call.live.people.len(), title);
                             }
                             if title.is_empty() {
-                                title = "Echo".into();
+                                title = "4dm".into();
                             }
                             overlay.update(&title, &lines);
                         }
@@ -694,7 +694,7 @@ impl Desk {
         let (title, label, ico) = match self.page {
             Page::Address => ("连接服务器", "连接服务器", "server"),
             Page::Register => ("创建账号", "注册并进入", "user-plus"),
-            _ => ("欢迎回来", "登录 Echo", "audio-lines"),
+            _ => ("欢迎回来", "登录 4dm", "audio-lines"),
         };
         let mut form = col()
             .w(px(372.))
@@ -710,7 +710,7 @@ impl Desk {
             .child(bold(title, 29., WHITE));
         if is_addr {
             form = form
-                .child(text("输入 Echo 服务端地址，进入你的社区。", 15., LIGHT).mb(px(14.)))
+                .child(text("输入 4dm 服务端地址，进入你的社区。", 15., LIGHT).mb(px(14.)))
                 .child(
                     col()
                         .gap(px(9.))
@@ -946,7 +946,7 @@ impl Desk {
             }
         } else {
             header = header
-                .child(bold("Echo", 21., WHITE))
+                .child(bold("4dm", 21., WHITE))
                 .child(fill())
                 .child(badge("个人空间", MINT, 0x203832));
             area = area
@@ -1036,7 +1036,7 @@ impl Desk {
         if self.overlay.take().is_none() {
             match Overlay::start() {
                 Ok(o) => {
-                    o.update("Echo", &["Ctrl+Alt+O  隐藏或显示".into()]);
+                    o.update("4dm", &["Ctrl+Alt+O  隐藏或显示".into()]);
                     self.overlay = Some(o);
                     self.notify("已开启浮窗，Ctrl+Alt+P 可切换位置");
                 }
@@ -1829,7 +1829,7 @@ impl Render for Desk {
                             .gap(px(9.))
                             .pl(px(6.))
                             .child(icon("audio-lines", 17., MINT))
-                            .child(text("Echo  社区", 12., WHITE))
+                            .child(text("4dm  社区", 12., WHITE))
                             .child(badge("0.7", LIGHT, BUTTON)),
                     ),
             );
