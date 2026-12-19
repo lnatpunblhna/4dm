@@ -1,0 +1,385 @@
+//! A process-local, click-through Windows popup. No global input hooks or game process access.
+use std::{
+    cell::RefCell,
+    ptr::{null, null_mut},
+    sync::{Arc, Mutex, mpsc},
+    thread::{self, JoinHandle},
+};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
+    core::w,
+};
+
+const REFRESH: u32 = WM_APP + 7;
+const TOGGLE: i32 = 1;
+const MOVE: i32 = 2;
+const ROWS: usize = 4;
+const CLASS: *const u16 = w!("EchoRoom.Overlay.0.7");
+const WIDTH: i32 = 350;
+const MINT: u32 = 0x69ebbe;
+const MUTED: u32 = 0xa8b0be;
+
+#[derive(Default, Clone, PartialEq, Eq)]
+struct Panel {
+    title: String,
+    lines: Vec<String>,
+}
+
+fn single_line(s: &str) -> String {
+    s.chars()
+        .take(192)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+impl Panel {
+    fn new(title: &str, lines: &[String]) -> Self {
+        let latest = &lines[lines.len().saturating_sub(ROWS)..];
+        Self {
+            title: single_line(title),
+            lines: latest.iter().map(|s| single_line(s)).collect(),
+        }
+    }
+    fn height(&self) -> i32 {
+        82 + self.lines.len().max(1) as i32 * 26
+    }
+}
+
+// Windows dispatch is thread-affine. The paint callback only borrows the last flushed snapshot.
+thread_local! {
+    static PANEL: RefCell<Panel> = RefCell::new(Panel::default());
+}
+
+pub struct Overlay {
+    hwnd: isize,
+    latest: Arc<Mutex<Panel>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Overlay {
+    pub fn start() -> Result<Self, String> {
+        let latest = Arc::new(Mutex::new(Panel::default()));
+        let shared = latest.clone();
+        let (ready, rx) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("echo-overlay".into())
+            .spawn(move || unsafe {
+                let hwnd = match create() {
+                    Ok(hwnd) => hwnd,
+                    Err(e) => {
+                        let _ = ready.send(Err(e));
+                        return;
+                    }
+                };
+                let mut corner = 0;
+                if ready.send(Ok(hwnd as isize)).is_err() {
+                    DestroyWindow(hwnd);
+                    return;
+                }
+                place(hwnd, corner);
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    match msg.message {
+                        REFRESH => {
+                            let next = shared.lock().unwrap().clone();
+                            let prev = PANEL.replace(next);
+                            if prev.height() != PANEL.with_borrow(Panel::height) {
+                                place(hwnd, corner);
+                            }
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                        WM_HOTKEY if msg.wParam == TOGGLE as usize => {
+                            if IsWindowVisible(hwnd) == 0 {
+                                place(hwnd, corner);
+                                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            } else {
+                                ShowWindow(hwnd, SW_HIDE);
+                            }
+                        }
+                        WM_HOTKEY if msg.wParam == MOVE as usize => {
+                            corner = (corner + 1) % 4;
+                            place(hwnd, corner);
+                        }
+                        _ => {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                }
+                // If Windows terminates the loop directly, release the window on its own thread.
+                if IsWindow(hwnd) != 0 {
+                    DestroyWindow(hwnd);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let hwnd = rx.recv().map_err(|_| "浮窗启动失败")??;
+        Ok(Self {
+            hwnd,
+            latest,
+            worker: Some(worker),
+        })
+    }
+
+    /// Use chronological order. At most the latest four lines appear.
+    pub fn update(&self, title: &str, lines: &[String]) {
+        let panel = Panel::new(title, lines);
+        let mut current = self.latest.lock().unwrap();
+        if *current != panel {
+            *current = panel;
+            unsafe {
+                PostMessageW(self.hwnd as HWND, REFRESH, 0, 0);
+            }
+        }
+    }
+}
+
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            if !worker.is_finished() {
+                unsafe {
+                    PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0);
+                }
+            }
+            let _ = worker.join();
+        }
+    }
+}
+
+unsafe fn create() -> Result<HWND, String> {
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let instance = GetModuleHandleW(null());
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
+            CLASS,
+            w!("Echo 游戏浮窗"),
+            WS_POPUP,
+            0,
+            0,
+            WIDTH,
+            100,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if hwnd.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        if SetLayeredWindowAttributes(hwnd, 0, 232, LWA_ALPHA) == 0 {
+            let error = std::io::Error::last_os_error();
+            DestroyWindow(hwnd);
+            return Err(error.to_string());
+        }
+        // Best-effort privacy protection on Windows versions that support it.
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        for (id, key, label) in [(TOGGLE, VK_O, "Ctrl+Alt+O"), (MOVE, VK_P, "Ctrl+Alt+P")] {
+            if RegisterHotKey(hwnd, id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, key as u32) == 0 {
+                DestroyWindow(hwnd);
+                return Err(format!("浮窗快捷键 {label} 已被占用"));
+            }
+        }
+        Ok(hwnd)
+    }
+}
+
+unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                PANEL.with_borrow(|p| paint(hwnd, p));
+                0
+            }
+            WM_NCHITTEST => HTTRANSPARENT as isize,
+            WM_ERASEBKGND => 1,
+            WM_DESTROY => {
+                UnregisterHotKey(hwnd, TOGGLE);
+                UnregisterHotKey(hwnd, MOVE);
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+}
+
+unsafe fn place(hwnd: HWND, corner: usize) {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let mut work = RECT::default();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) == 0 {
+            work.right = GetSystemMetrics(SM_CXSCREEN);
+            work.bottom = GetSystemMetrics(SM_CYSCREEN);
+        }
+        let (width, height) = (px(WIDTH), px(PANEL.with_borrow(Panel::height)));
+        let left = if corner == 0 || corner == 1 {
+            work.right - width - px(20)
+        } else {
+            work.left + px(20)
+        };
+        let top = if corner == 0 || corner == 3 {
+            work.top + px(20)
+        } else {
+            work.bottom - height - px(20)
+        };
+        SetWindowPos(hwnd, HWND_TOPMOST, left, top, width, height, SWP_NOACTIVATE);
+        let clip = CreateRoundRectRgn(0, 0, width + 1, height + 1, px(26), px(26));
+        if !clip.is_null() && SetWindowRgn(hwnd, clip, 1) == 0 {
+            DeleteObject(clip);
+        }
+    }
+}
+
+fn bgr(rgb: u32) -> u32 {
+    rgb.swap_bytes() >> 8
+}
+
+unsafe fn paint(hwnd: HWND, panel: &Panel) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(hwnd, &mut ps);
+        if dc.is_null() {
+            return;
+        }
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let height = panel.height();
+        let fill = |x: i32, y: i32, w: i32, h: i32, color: u32| {
+            let r = RECT {
+                left: px(x),
+                top: px(y),
+                right: px(x + w),
+                bottom: px(y + h),
+            };
+            let brush = CreateSolidBrush(bgr(color));
+            FillRect(dc, &r, brush);
+            DeleteObject(brush);
+        };
+        fill(0, 0, WIDTH, height, 0x12161c);
+        fill(15, 43, WIDTH - 30, 1, 0x303941);
+        for (i, h) in [6, 14, 21, 12, 6].into_iter().enumerate() {
+            fill(16 + 5 * i as i32, 22 - h / 2, 3, h, MINT);
+        }
+        SetBkMode(dc, TRANSPARENT as i32);
+        let label = |text: &str, x: i32, y: i32, size: i32, color: u32, bold: bool| {
+            let font = CreateFontW(
+                -px(size),
+                0,
+                0,
+                0,
+                if bold { 600 } else { 400 },
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                0,
+                0,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                w!("Microsoft YaHei UI"),
+            );
+            let old = SelectObject(dc, font);
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let mut rect = RECT {
+                left: px(x),
+                top: px(y),
+                right: px(WIDTH - 15),
+                bottom: px(y + 24),
+            };
+            SetTextColor(dc, bgr(color));
+            DrawTextW(
+                dc,
+                utf16.as_ptr(),
+                utf16.len() as i32,
+                &mut rect,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(dc, old);
+            DeleteObject(font);
+        };
+        label("Echo", 49, 10, 16, MINT, true);
+        label(&panel.title, 101, 10, 14, 0xf1f5fa, true);
+        if panel.lines.is_empty() {
+            label("等待新消息…", 16, 50, 13, MUTED, false);
+        }
+        for (i, line) in panel.lines.iter().enumerate() {
+            let latest = i + 1 == panel.lines.len();
+            label(
+                line,
+                16,
+                50 + 26 * i as i32,
+                14,
+                if latest { 0xffffff } else { 0xc0c8d0 },
+                latest,
+            );
+        }
+        label(
+            "Ctrl+Alt+O  显隐       Ctrl+Alt+P  移动",
+            16,
+            height - 29,
+            12,
+            MUTED,
+            false,
+        );
+        EndPaint(hwnd, &ps);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_last_four_sanitized_lines() {
+        let p = Panel::new("队伍\0", &["0", "1", "2", "3", "4\n5"].map(String::from));
+        assert_eq!(p.title, "队伍 ");
+        assert_eq!(p.lines, ["1", "2", "3", "4 5"]);
+        assert_eq!(p.height(), 186);
+    }
+
+    #[test]
+    #[ignore = "opens a real overlay for an interactive Windows desktop"]
+    fn popup_is_click_through_moves_hides_and_releases_keys() {
+        use std::time::Duration;
+        let overlay = Overlay::start().unwrap();
+        let hwnd = overlay.hwnd as HWND;
+        overlay.update("测试频道", &["Echo · 语音通话".into(), "消息预览".into()]);
+        let wait = || thread::sleep(Duration::from_millis(180));
+        wait();
+        unsafe {
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let required = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+            assert_eq!(style & required, required);
+            let mut before = RECT::default();
+            GetWindowRect(hwnd, &mut before);
+            PostMessageW(hwnd, WM_HOTKEY, MOVE as usize, 0);
+            wait();
+            let mut after = RECT::default();
+            GetWindowRect(hwnd, &mut after);
+            assert_ne!(before.top, after.top);
+            PostMessageW(hwnd, WM_HOTKEY, TOGGLE as usize, 0);
+            wait();
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            drop(overlay);
+            assert_eq!(IsWindow(hwnd), 0);
+        }
+        drop(Overlay::start().unwrap());
+    }
+}

@@ -1,0 +1,5 @@
+LICENSE -text
+README.txt -text -whitespace
+*.asc -text
+*.7z binary
+*.xz binary

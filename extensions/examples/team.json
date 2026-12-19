@@ -1,0 +1,6 @@
+{
+  "command": "team",
+  "description": "输入人数和游戏名，发送组队邀请",
+  "min_args": 2,
+  "templates": ["组队还差 {1} 人，一起玩 {2} 吗？"]
+}

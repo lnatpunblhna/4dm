@@ -1,0 +1,144 @@
+# Echo 0.7 服务端与接口
+
+一个 EchoServer 进程可以托管多个社区。账号、好友、社区、频道、消息和附件存入 SQLite。WebRTC 的在线成员与待取信令保存在内存里，重启服务后需要重新加入通话。
+
+## 运行与部署
+
+程序默认在当前工作目录下创建 `echo.sqlite3`，只监听本机 TCP `127.0.0.1:47830`。使用 Windows 便携包时，在解压目录打开 PowerShell 运行以下命令。
+
+```powershell
+.\EchoServer.exe
+```
+
+要在可信局域网内使用，可显式指定服务端电脑的网卡地址和数据库文件。请将示例 IP 替换成实际的局域网 IP。数据库父目录应存在且可写。
+
+```powershell
+.\EchoServer.exe 192.168.1.8:47830 --db .\echo.sqlite3
+```
+
+同一网络的用户在客户端输入 `192.168.1.8:47830`。用 Ctrl+C 停止服务。服务端与客户端独立，服务器无需图形桌面。也可在项目根目录单独编译并在 Linux 上启动。
+
+```sh
+cargo build --release --locked -p echo-server
+./target/release/echo-server 127.0.0.1:47830 --db ./echo.sqlite3
+```
+
+- **只在可信网络或受控加密隧道内使用。** 账号注册开放，当前 TCP 连接没有 TLS。密码、登录令牌、聊天、文件以及 WebRTC 信令在此连接上明文传输。不要开放到公网，也不要重复使用重要密码。数据库内密码采用 Argon2 存储，登录令牌仅存摘要，消息和附件在库中可读。
+- 数据位置相对于**启动时的工作目录**。建议使用固定绝对路径。只启动一个服务端实例管理同一数据库，因为通话状态在本进程中。备份时先停服，保留数据库及同名 `-wal`、`-shm` 文件或使用 SQLite 在线备份接口。请限制文件访问并监控磁盘空间，当前没有自动附件清理。
+- WebRTC 通话由参与者之间建立媒体连接，EchoServer 只交换信令。能登录不代表媒体网络可达，跨隔离网络、受限防火墙或复杂 NAT 时可能无法通话。服务端未提供 TURN 或 SFU。
+- 此端口还支持 ECH2 临时房间。此类房间无需社区账号，按临时房间码隔离，不写入社区数据库。临时房间码和社区邀请码用途不同。多人房间需要使用支持扩展成员编号的客户端。
+
+## TCP 请求格式
+
+每个请求新建一条 TCP 连接，发送 5 个字节 `45 43 48 32 03`，读取服务端返回的四个 ASCII 字节 `ECH2`。之后发送 4 字节无符号大端长度和对应字节数的 UTF-8 JSON。响应同样是 4 字节大端长度和一个 JSON 对象，随后服务端关闭本次连接。收发两端的 JSON 负载上限均为 12 MiB。应用应设置超时，循环读取完整帧，遇到提前断开或超长长度应中止处理。
+
+以下示例仅依赖 Python 标准库，调用 `hello` 检查版本。
+
+```python
+import json
+import socket
+import struct
+
+def packet(sock, n):
+    result = bytearray()
+    while len(result) < n:
+        part = sock.recv(n - len(result))
+        if not part:
+            raise ConnectionError("响应提前结束")
+        result.extend(part)
+    return bytes(result)
+
+def rpc(request):
+    with socket.create_connection(("127.0.0.1", 47830), timeout=12) as s:
+        s.sendall(b"ECH2\x03")
+        if packet(s, 4) != b"ECH2":
+            raise ValueError("协议不兼容")
+        data = json.dumps(request, ensure_ascii=False).encode("utf-8")
+        s.sendall(struct.pack(">I", len(data)) + data)
+        size, = struct.unpack(">I", packet(s, 4))
+        if not 1 <= size <= 12 * 1024 * 1024:
+            raise ValueError("无效的响应长度")
+        result = json.loads(packet(s, size))
+        if "error" in result:
+            raise RuntimeError(result["error"])
+        return result
+
+print(rpc({"op": "hello"}))
+```
+
+请求对象必须有 `op`，除 `hello`、`register` 和 `login` 外，还必须传对应用户的 `token`。所有 ID 为正整数。成功的列表响应统一为 `{"items":[...]}`，下表中用「列表」表示。标记为「成功」的响应为 `{"ok":true}`。业务错误为 `{"error":"原因"}`。切勿在日志、客户端脚本或示例源码中保存真实密码及令牌。
+
+## 账号
+
+| op | 其他请求字段 | 成功响应 |
+|---|---|---|
+| hello | 无 | version |
+| register | name, password | id, name, token |
+| login | name, password | id, name, token |
+| logout | 无 | 成功，注销当前令牌并移除该登录下的语音连接记录 |
+
+用户名去除首尾空白后为 1–24 字符，ASCII 字母大小写不区分。密码为 8–128 字符，不可全为空白。令牌自签发起 30 天有效，登录会签发新令牌，已有令牌保留各自有效期。机器人应注册独立账号，使用相同权限规则。
+
+## 社区和权限
+
+`server` 字段表示社区 ID。名称最多 48 个字符。创建社区后自动创建一个文字频道和一个语音频道。
+
+| op | 其他请求字段 | 成功响应及权限 |
+|---|---|---|
+| servers | 无 | 本人已加入的社区列表，每项包含 id, name, role, invite |
+| create_server | name | id, invite，创建者为 owner |
+| join_server | invite | id，重复加入保持原身份 |
+| leave_server | server | 成功，owner 不可退出 |
+| rotate_invite | server | invite，旧码失效，需 admin 或 owner |
+| channels | server | 频道列表，每项包含 id, name, kind，正在通话的语音频道还会返回 participants 用户 ID 数组，需社区成员 |
+| create_channel | server, name, kind | id，kind 为 text 或 voice，需 admin 或 owner |
+| delete_channel | server, channel | 成功，删除频道及所属消息、附件和信令，需 admin 或 owner |
+| members | server | 成员列表，每项包含 id, name, role，需社区成员 |
+| set_role | server, user, role | 成功，限 owner 将其他成员设为 admin 或 member |
+| kick | server, user | 成功，owner 可移除非 owner，admin 可移除 member |
+
+移除成员会终止其在该社区的信令访问。移除本身不封禁账号，持有有效邀请码的用户可以再次加入。如需阻止重复加入，应在移除后更换邀请码并限制新码传播。
+
+## 好友和消息
+
+| op | 其他请求字段 | 成功响应 |
+|---|---|---|
+| friends | 无 | 列表，每项包含 id, name, status，状态为 incoming、outgoing 或 friend |
+| add_friend | name | 成功，发送申请 |
+| accept_friend | user | 成功，接受对方申请 |
+| remove_friend | user | 成功，取消申请、拒绝申请或解除好友关系 |
+| send | channel 或 user，text，附件可传 filename 和 data | 消息 id |
+| messages | channel 或 user，可传 after、before | 消息列表 |
+| download | file | filename, data |
+| delete_message | id | 成功，删除消息和附件 |
+
+- `channel` 与 `user` 二选一。社区成员可在两种频道发消息。私信的 `user` 是另一方的账号 ID，双方须为已确认好友。解除关系后无法读写历史私信或下载私信附件，恢复好友关系后可再次读取。
+- `text` 的 UTF-8 长度最多 8192 字节。纯文件消息可省略文字。附件名最多 128 字符，不可含目录或路径分隔符。附件内容用标准带填充的 Base64，原始数据最多 8 MiB。调用下载后，客户端应让用户选择本地保存位置。
+- 每条消息含 `id, sender, name, text, time, file, filename`。时间是 Unix 秒，文件 ID 是附带文件的消息 ID。无附件时最后两项均为空值。使用 `after=0` 取最新 100 条，`before=最早消息ID` 向前翻页，`after=已读最大ID` 获取后续最多 100 条。边界不含端点，列表按 ID 升序。
+- 普通用户可删除本人发送的消息，owner 和 admin 可删除所属社区频道的其他消息。管理员无法查看或删除他人的私信。
+
+## 语音与屏幕共享
+
+`voice_auth` 和所有 `rtc_` 请求都要求 `channel` 为当前账号有权限访问的语音频道。每次加入通话时，客户端生成一个新的 32 字节字符串作为 `session`，例如 UUID 去掉连字符后的 32 个十六进制字符。此后用同一登录令牌、频道和通话标识进行轮询与发送。
+
+| op | 其他请求字段 | 成功响应 |
+|---|---|---|
+| voice_auth | channel | id, name, server, channel |
+| rtc_join | channel, session | id, name, peers, signals |
+| rtc_poll | channel, session | id, name, peers, signals |
+| rtc_signal | channel, session, to, data | 正常入队时返回成功，负载过高时额外返回 retry，to 是同一通话中另一位用户的 ID |
+| rtc_leave | channel, session | 成功 |
+
+语音频道不设固定人数上限。每对成员都需要建立 WebRTC 连接，实际可用规模取决于客户端性能和上行带宽。`peers` 为除本人之外的成员数组，元素含 `id, name`。`signals` 为排队的信令数组，元素含 `from, data`，返回时清空。建议每 500 毫秒轮询一次。20 秒未刷新会话将在下一次信令请求时回收，离开、踢出或注销时清除对应成员的未取信令。
+
+信令 `data` 必须是 JSON 对象，序列化后最多 65536 字节。每位接收者可缓存来自每个发送者的 8 条信令，接收队列的总预算为 6 MiB，每条计入 96 字节额外开销。每个发送者的消息按发送顺序交付。收到 `{"ok":true,"retry":true}` 表示该条信令未入队，客户端应在接收者下次轮询后重试，或等待 WebRTC 重新发起协商。
+
+## 临时房间与连接负载
+
+临时房间按需分配成员编号，离开时释放编号并优先复用最小空号。服务端对正在处理的握手和 RPC 合计保留 128 个并发名额，已入房的长连接不占此名额。每条临时房间连接使用独立的收发线程。系统线程、内存和网络吞吐量会影响实际容量。
+
+握手结果的首字节为 0 至 3 时直接表示成员编号。编号从 4 开始使用前缀 255，随后附带 8 字节无符号大端编号。错误码 4 和 6 分别表示房间不存在和服务端繁忙。成功后紧跟 16 字节房间码。后续消息包含 1 字节类型、1 字节编号和 4 字节大端载荷长度。若编号字节为 255，则在长度与载荷之间附加 8 字节大端编号，载荷长度不含此字段。旧客户端只支持 0 至 3 号成员，请让所有参与者使用新版客户端。
+
+## 验证
+
+在仓库根目录运行 `cargo test --locked -p echo-server`。测试通过回环地址和临时数据库验证 API，覆盖六人语音频道的加入、互发信令、退出重连以及 17 人临时房间的名单同步和编号复用。测试不修改运行中的服务端数据，也不会调用麦克风或截取屏幕。

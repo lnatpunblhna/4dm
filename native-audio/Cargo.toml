@@ -1,0 +1,20 @@
+[package]
+license = "MIT"
+repository = "https://github.com/lnatpunblhna/4dm"
+name = "echo-audio"
+version = "0.7.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+cpal = "0.16"
+opus1 = "0.3"
+sonora = "0.3"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev]
+opt-level = 3
+debug = 0

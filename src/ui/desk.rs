@@ -1,0 +1,1911 @@
+mod audio;
+mod voice;
+use super::*;
+use crate::call::Command;
+use crate::{call::Call, client::Client};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use echo_extensions::{Overlay, Plugins};
+use serde_json::{Value as V, json};
+use std::path::PathBuf;
+
+type Id = i64;
+fn id(x: &V) -> Id {
+    x["id"].as_i64().unwrap_or(0)
+}
+fn st(x: &V, k: &str) -> String {
+    x[k].as_str().unwrap_or_default().into()
+}
+fn find(items: &[V], n: Id) -> &V {
+    items.iter().find(|x| id(x) == n).unwrap_or(&V::Null)
+}
+fn list(reply: V) -> Vec<V> {
+    reply["items"].as_array().cloned().unwrap_or_default()
+}
+fn value(v: &Entity<InputState>, cx: &App) -> String {
+    v.read(cx).value().trim().to_string()
+}
+fn clear(v: &Entity<InputState>, win: &mut Window, cx: &mut Context<Desk>) {
+    v.update(cx, |s, cx| s.set_value("", win, cx));
+}
+fn focus(v: &Entity<InputState>, win: &mut Window, cx: &mut Context<Desk>) {
+    v.update(cx, |s, cx| s.focus(win, cx));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Address,
+    Login,
+    Register,
+    Home,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialog {
+    Community,
+    Join,
+    Channel,
+    Voice,
+    Friend,
+    Settings,
+    Emoji,
+    Sharing,
+    Sound,
+    Device(bool),
+    Volume(Id),
+    Invite,
+    Member(Id),
+    Confirm(&'static str, Id),
+}
+#[derive(Default)]
+struct Data {
+    servers: Vec<V>,
+    channels: Vec<V>,
+    members: Vec<V>,
+    friends: Vec<V>,
+    messages: Vec<V>,
+    server: Id,
+    target: Id,
+}
+impl Data {
+    fn load(
+        c: &Client,
+        mut server: Id,
+        mut target: Id,
+        before: Option<Id>,
+    ) -> Result<Self, String> {
+        let requested = target;
+        let servers = list(c.rpc(json!({"op":"servers"}))?);
+        let friends = list(c.rpc(json!({"op":"friends"}))?);
+        let (mut channels, mut members) = (vec![], vec![]);
+        if server > 0 && find(&servers, server).is_null() {
+            server = 0;
+            target = 0;
+        }
+        if server > 0 {
+            channels = list(c.rpc(json!({"op":"channels","server":server}))?);
+            members = list(c.rpc(json!({"op":"members","server":server}))?);
+            if target == 0 || find(&channels, target).is_null() {
+                target = channels.first().map(id).unwrap_or_default();
+            }
+        } else if find(&friends, target)["status"] != "friend" {
+            target = 0;
+        }
+        let messages = if target > 0 {
+            let mut req = Self::conversation(server, target, "messages");
+            if target == requested
+                && let Some(cursor) = before
+            {
+                req["before"] = json!(cursor);
+            }
+            list(c.rpc(req)?)
+        } else {
+            vec![]
+        };
+        Ok(Self {
+            servers,
+            channels,
+            members,
+            friends,
+            messages,
+            server,
+            target,
+        })
+    }
+    fn conversation(server: Id, target: Id, op: &str) -> V {
+        if server > 0 {
+            json!({"op":op,"channel":target})
+        } else {
+            json!({"op":op,"user":target})
+        }
+    }
+    fn community(&self) -> &V {
+        find(&self.servers, self.server)
+    }
+    fn channel(&self) -> &V {
+        find(
+            if self.server > 0 {
+                &self.channels
+            } else {
+                &self.friends
+            },
+            self.target,
+        )
+    }
+    fn manager(&self) -> bool {
+        matches!(self.community()["role"].as_str(), Some("owner" | "admin"))
+    }
+}
+
+pub struct Desk {
+    page: Page,
+    client: Client,
+    user: V,
+    data: Data,
+    address: Entity<InputState>,
+    username: Entity<InputState>,
+    password: Entity<InputState>,
+    arg: Entity<InputState>,
+    draft: Entity<InputState>,
+    file: Option<PathBuf>,
+    avatars: [Picture; 4],
+    scroll: ScrollHandle,
+    pages: Vec<Id>,
+    modal: Option<Dialog>,
+    error: String,
+    info: String,
+    info_at: Instant,
+    clear_inputs: bool,
+    busy: bool,
+    syncing: bool,
+    rev: u64,
+    refresh: Instant,
+    online: bool,
+    plugins: Plugins,
+    plugin_error: String,
+    overlay: Option<Overlay>,
+    call: Option<Call>,
+    frame: Option<Picture>,
+    audio: audio::Panel,
+    system_audio: bool,
+    show_chat: bool,
+}
+
+impl Desk {
+    pub fn new(win: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (saved, remembered) = settings::load();
+        let address = cx.new(|cx| {
+            InputState::new(win, cx)
+                .placeholder("例如 192.168.1.8:47830")
+                .default_value(saved)
+        });
+        let username = cx.new(|cx| InputState::new(win, cx).placeholder("用户名"));
+        let password = cx.new(|cx| {
+            InputState::new(win, cx)
+                .masked(true)
+                .placeholder("密码，至少 8 个字符")
+        });
+        let arg = cx.new(|cx| InputState::new(win, cx).placeholder("在此输入…"));
+        let draft =
+            cx.new(|cx| InputState::new(win, cx).placeholder("发送消息，或输入 /help 查看命令"));
+        for (i, entity) in [&address, &username, &password, &arg, &draft]
+            .into_iter()
+            .enumerate()
+        {
+            cx.subscribe_in(entity, win, move |s, _, event, win, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) && !s.busy {
+                    match i {
+                        0 if s.page == Page::Address => s.authenticate(cx),
+                        1 if s.page != Page::Home => focus(&s.password, win, cx),
+                        2 if matches!(s.page, Page::Login | Page::Register) => s.authenticate(cx),
+                        3 if s.modal.is_some() => s.submit(cx),
+                        4 if s.modal.is_none() && s.page == Page::Home => s.send(win, cx),
+                        _ => (),
+                    }
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(win, async move |weak, cx| {
+            let mut interval = 100;
+            loop {
+                executor.timer(Duration::from_millis(interval)).await;
+                interval = match cx.update(|win, app| {
+                    weak.update(app, |s, cx| {
+                        s.tick(win, cx);
+                        match &s.call {
+                            Some(c) if c.live.source.is_some() => 15,
+                            Some(_) => 45,
+                            None => 100,
+                        }
+                    })
+                }) {
+                    Ok(Ok(ms)) => ms,
+                    _ => break,
+                };
+            }
+        })
+        .detach();
+        let sheet = image::load_from_memory(include_bytes!("../../assets/avatars.png")).unwrap();
+        let side = sheet.width() / 2;
+        let avatars = std::array::from_fn(|i| {
+            picture(
+                sheet
+                    .crop_imm(
+                        i as u32 % 2 * side + 6,
+                        i as u32 / 2 * side + 6,
+                        side - 12,
+                        side - 12,
+                    )
+                    .thumbnail(128, 128),
+            )
+        });
+        let mut plugin_error = String::new();
+        let plugins = Plugins::load().unwrap_or_else(|e| {
+            plugin_error = e;
+            Plugins::default()
+        });
+        let mut s = Self {
+            page: Page::Address,
+            client: Client::default(),
+            user: V::Null,
+            data: Data::default(),
+            address,
+            username,
+            password,
+            arg,
+            draft,
+            file: None,
+            avatars,
+            scroll: ScrollHandle::new(),
+            pages: vec![],
+            modal: None,
+            error: String::new(),
+            info: String::new(),
+            info_at: Instant::now(),
+            clear_inputs: false,
+            busy: false,
+            syncing: false,
+            rev: 0,
+            refresh: Instant::now(),
+            online: true,
+            plugins,
+            plugin_error,
+            overlay: None,
+            call: None,
+            frame: None,
+            audio: audio::Panel::new(cx),
+            system_audio: false,
+            show_chat: true,
+        };
+        if remembered {
+            s.authenticate(cx)
+        } else {
+            focus(&s.address, win, cx)
+        }
+        s
+    }
+    fn notify(&mut self, s: impl Into<String>) {
+        self.info = s.into();
+        self.info_at = Instant::now();
+    }
+    fn tick(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if let Some(call) = &mut self.call {
+            let (dirty, note) = call.tick(&mut self.frame, win);
+            self.audio
+                .peers
+                .retain(|id, _| call.live.people.contains_key(id));
+            if let Some(Dialog::Volume(id)) = self.modal
+                && !call.live.people.contains_key(&id)
+            {
+                self.modal = None;
+            }
+            if !call.active() {
+                self.call = None;
+                if matches!(self.modal, Some(Dialog::Volume(_) | Dialog::Sharing)) {
+                    self.modal = None;
+                }
+            }
+            if let Some(n) = note {
+                self.notify(n);
+            }
+            if dirty {
+                cx.notify();
+            }
+        }
+        if self.call.is_none()
+            && let Some(old) = self.frame.take()
+        {
+            let _ = win.drop_image(old);
+            cx.notify();
+        }
+        if !self.info.is_empty() && self.info_at.elapsed().as_secs() > 3 {
+            self.info.clear();
+            cx.notify();
+        }
+        if self.page == Page::Home
+            && !self.syncing
+            && !self.busy
+            && self.refresh.elapsed().as_millis() > 1450
+        {
+            self.sync(cx);
+        }
+    }
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::Home {
+            return;
+        }
+        self.syncing = true;
+        let (server, target, rev, client) = (
+            self.data.server,
+            self.data.target,
+            self.rev,
+            self.client.clone(),
+        );
+        let before = self.pages.last().copied();
+        let task = cx
+            .background_executor()
+            .spawn(async move { Data::load(&client, server, target, before) });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |s, cx| {
+                if rev != s.rev {
+                    return;
+                }
+                s.syncing = false;
+                s.refresh = Instant::now();
+                match result {
+                    Ok(snapshot) => {
+                        s.online = true;
+                        let scroll =
+                            s.data.messages.last().map(id) != snapshot.messages.last().map(id);
+                        if s.data.target != snapshot.target || s.data.server != snapshot.server {
+                            s.clear_inputs = true;
+                            s.pages.clear();
+                            s.file = None;
+                            s.modal = None;
+                        }
+                        s.data = snapshot;
+                        if scroll {
+                            s.scroll.scroll_to_bottom();
+                        }
+                        if let Some(overlay) = &s.overlay {
+                            let mut lines = s
+                                .data
+                                .messages
+                                .iter()
+                                .rev()
+                                .take(4)
+                                .map(|m| {
+                                    format!(
+                                        "{}  {}",
+                                        st(m, "name"),
+                                        if m["file"].is_number() {
+                                            st(m, "filename")
+                                        } else {
+                                            st(m, "text")
+                                        }
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            lines.reverse();
+                            let mut title = st(s.data.channel(), "name");
+                            if let Some(call) = &s.call {
+                                let name = &call.name;
+                                title =
+                                    format!("{} · {} 人 | {}", name, call.live.people.len(), title);
+                            }
+                            if title.is_empty() {
+                                title = "Echo".into();
+                            }
+                            overlay.update(&title, &lines);
+                        }
+                    }
+                    Err(e) => {
+                        if e.contains("登录已过期") {
+                            s.logout();
+                        }
+                        if s.online {
+                            s.notify(e);
+                        }
+                        s.online = false;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn run(&mut self, req: V, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error.clear();
+        let op = st(&req, "op");
+        let client = self.client.clone();
+        let file = if op == "send" {
+            self.file.clone()
+        } else {
+            None
+        };
+        let task = cx.background_executor().spawn(async move {
+            let mut req = req;
+            if let Some(file) = file {
+                if file.metadata().map_err(|_| "找不到文件")?.len() > 8 * 1024 * 1024 {
+                    return Err("文件上限为 8 MiB".into());
+                }
+                let data = std::fs::read(&file).map_err(|_| "文件读取失败")?;
+                req["filename"] = json!(file.file_name().unwrap_or_default().to_string_lossy());
+                req["data"] = json!(STANDARD.encode(data));
+            }
+            client.rpc(req)
+        });
+        cx.spawn(async move |weak, cx| {
+            let reply = task.await;
+            let _ = weak.update(cx, |s, cx| {
+                s.busy = false;
+                match reply {
+                    Err(e) => s.error = e,
+                    Ok(v) => s.success(&op, v, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn success(&mut self, op: &str, v: V, cx: &mut Context<Self>) {
+        self.modal = None;
+        self.error.clear();
+        self.clear_inputs = matches!(
+            op,
+            "hello"
+                | "login"
+                | "register"
+                | "send"
+                | "create_server"
+                | "join_server"
+                | "create_channel"
+                | "leave_server"
+                | "delete_channel"
+                | "remove_friend"
+        );
+        if self.clear_inputs {
+            self.file = None;
+            self.pages.clear();
+        }
+        match op {
+            "hello" => {
+                if !st(&v, "version").starts_with("0.7.") {
+                    self.error = "请使用 0.7 版本服务端".into();
+                    return;
+                }
+                if settings::save(&self.client.addr).is_err() {
+                    self.notify("本次连接成功，但地址未能保存");
+                }
+                self.page = Page::Login;
+            }
+            "login" | "register" => {
+                self.client.token = st(&v, "token");
+                self.user = v;
+                self.page = Page::Home;
+                self.online = true;
+            }
+            "create_server" | "join_server" => {
+                self.data.channels.clear();
+                self.data.members.clear();
+                self.data.messages.clear();
+                self.data.server = id(&v);
+                self.data.target = 0;
+            }
+            "create_channel" => self.data.target = id(&v),
+            "leave_server" => {
+                self.data = Data::default();
+                self.call = None;
+            }
+            "delete_channel" | "remove_friend" => {
+                self.data.target = 0;
+            }
+            "rotate_invite" => {
+                cx.write_to_clipboard(ClipboardItem::new_string(st(&v, "invite")));
+                self.notify("新邀请码已复制");
+            }
+            "send" => {
+                self.file = None;
+                self.scroll.scroll_to_bottom();
+            }
+            "add_friend" => self.notify("好友申请已发送"),
+            _ => (),
+        }
+        self.rev += 1;
+        self.sync(cx);
+    }
+    fn authenticate(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if self.page == Page::Address {
+            self.client.addr = value(&self.address, cx);
+            if self.client.addr.is_empty() {
+                self.error = "请填写服务器地址和端口".into();
+                return;
+            }
+            self.run(json!({"op":"hello"}), cx)
+        } else {
+            let name = value(&self.username, cx);
+            let pass = self.password.read(cx).value().to_string();
+            if name.is_empty() || pass.chars().count() < 8 {
+                self.error = "请填写用户名和至少 8 位的密码".into();
+                return;
+            }
+            self.run(json!({"op":if self.page==Page::Login{"login"}else{"register"},"name":name,"password":pass}),cx);
+        }
+    }
+    fn logout(&mut self) {
+        let client = self.client.clone();
+        std::thread::spawn(move || {
+            let _ = client.rpc(json!({"op":"logout"}));
+        });
+        self.clear_inputs = true;
+        self.pages.clear();
+        self.client.token.clear();
+        self.user = V::Null;
+        self.page = Page::Login;
+        self.rev += 1;
+        self.syncing = false;
+        self.data = Data::default();
+        self.modal = None;
+        self.call = None;
+        self.overlay = None;
+        self.file = None;
+        self.error.clear();
+    }
+    fn open(&mut self, d: Dialog, win: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if matches!(d, Dialog::Sound | Dialog::Device(_)) {
+            self.scan_audio(cx);
+        }
+        if let Dialog::Volume(peer) = d {
+            let level = self.audio.peers.get(&peer).copied().unwrap_or(100);
+            self.audio.sliders[3].update(cx, |v, cx| v.set_value(level as f32, win, cx));
+        }
+        self.modal = Some(d);
+        self.error.clear();
+        clear(&self.arg, win, cx);
+        if matches!(
+            d,
+            Dialog::Community | Dialog::Join | Dialog::Channel | Dialog::Voice | Dialog::Friend
+        ) {
+            focus(&self.arg, win, cx);
+        }
+        cx.notify();
+    }
+    fn select(&mut self, server: Id, target: Id, win: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.rev += 1;
+        self.pages.clear();
+        self.error.clear();
+        self.modal = None;
+        self.file = None;
+        clear(&self.draft, win, cx);
+        if server != self.data.server {
+            self.data.channels.clear();
+            self.data.members.clear();
+        }
+        self.data.messages.clear();
+        self.data.server = server;
+        self.data.target = target;
+        if target > 0 {
+            focus(&self.draft, win, cx);
+        }
+        self.sync(cx);
+        cx.notify();
+    }
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        let a = value(&self.arg, cx);
+        let cmd = match self.modal {
+            Some(Dialog::Community) => json!({"op":"create_server","name":a}),
+            Some(Dialog::Join) => json!({"op":"join_server","invite":a}),
+            Some(Dialog::Channel | Dialog::Voice) => {
+                json!({"op":"create_channel","kind":if self.modal==Some(Dialog::Voice){"voice"}else{"text"},"server":self.data.server,"name":a})
+            }
+            Some(Dialog::Friend) => json!({"op":"add_friend","name":a}),
+            Some(Dialog::Confirm(op, n)) => {
+                json!({"op":op,"server":self.data.server,"user":n,"channel":n,"id":n})
+            }
+            _ => return,
+        };
+        self.run(cmd, cx);
+    }
+    fn send(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.data.target == 0 {
+            return;
+        }
+        let raw = value(&self.draft, cx);
+        if raw == "/help" {
+            self.open(Dialog::Settings, win, cx);
+            return;
+        }
+        if raw.is_empty() && self.file.is_none() {
+            return;
+        }
+        let mut req = Data::conversation(self.data.server, self.data.target, "send");
+        match self.plugins.expand(&raw) {
+            Ok(msg) => req["text"] = json!(msg),
+            Err(e) => {
+                self.error = e;
+                return;
+            }
+        }
+        self.run(req, cx);
+    }
+}
+fn chip(tag: impl Into<ElementId>, glyph: &str, label: &str) -> Stateful<Div> {
+    button(tag)
+        .px(px(12.))
+        .h(px(36.))
+        .bg(rgb(BUTTON))
+        .child(icon(glyph, 16., LIGHT))
+        .child(bold(label.to_owned(), 13., WHITE))
+}
+fn tool(tag: impl Into<ElementId>, glyph: &str, hint: &'static str) -> Stateful<Div> {
+    button(tag)
+        .size(px(30.))
+        .child(icon(glyph, 17., LIGHT))
+        .tooltip(move |w, c| component::tooltip::Tooltip::new(hint).build(w, c))
+}
+fn label_role(role: &str) -> &'static str {
+    match role {
+        "admin" => "管理员",
+        "owner" => "所有者",
+        _ => "成员",
+    }
+}
+fn section() -> Div {
+    row()
+        .h(px(63.))
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(rgb(EDGE))
+        .gap(px(10.))
+        .px(px(17.))
+}
+fn initials(name: &str) -> String {
+    name.chars()
+        .take(if name.is_ascii() { 2 } else { 1 })
+        .collect::<String>()
+        .to_uppercase()
+}
+
+impl Desk {
+    fn avatar(&self, n: Id, size: f32) -> impl IntoElement + use<> {
+        img(self.avatars[(n.saturating_sub(1) as usize) % 4].clone())
+            .size(px(size))
+            .rounded_full()
+            .flex_shrink_0()
+    }
+    fn signin(&self, cx: &mut Context<Self>) -> Div {
+        let is_addr = self.page == Page::Address;
+        let register = self.page == Page::Register;
+        let (title, label, ico) = match self.page {
+            Page::Address => ("连接服务器", "连接服务器", "server"),
+            Page::Register => ("创建账号", "注册并进入", "user-plus"),
+            _ => ("欢迎回来", "登录 Echo", "audio-lines"),
+        };
+        let mut form = col()
+            .w(px(372.))
+            .gap(px(16.))
+            .child(
+                row()
+                    .size(px(50.))
+                    .rounded(px(15.))
+                    .bg(rgb(0x203832))
+                    .justify_center()
+                    .child(icon(ico, 25., MINT)),
+            )
+            .child(bold(title, 29., WHITE));
+        if is_addr {
+            form = form
+                .child(text("输入 Echo 服务端地址，进入你的社区。", 15., LIGHT).mb(px(14.)))
+                .child(
+                    col()
+                        .gap(px(9.))
+                        .child(bold("服务器地址", 14., WHITE))
+                        .child(field(&self.address, "globe", self.busy))
+                        .child(text("支持 IP 或域名，请在末尾加上端口号。", 13., SOFT)),
+                );
+        } else {
+            form = form
+                .child(
+                    row()
+                        .gap(px(9.))
+                        .mb(px(7.))
+                        .child(icon("server", 17., MINT))
+                        .child(
+                            text(self.client.addr.clone(), 14., LIGHT)
+                                .flex_1()
+                                .truncate(),
+                        )
+                        .child(
+                            button("change")
+                                .child(text("更换服务器", 13., MINT))
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    if !s.busy {
+                                        s.error.clear();
+                                        s.page = Page::Address;
+                                        clear(&s.password, w, cx);
+                                        focus(&s.address, w, cx);
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+                .child(field(&self.username, "user", self.busy))
+                .child(field(&self.password, "lock", self.busy))
+                .child(text(
+                    "仅供可信网络使用，请勿复用其他服务的密码。",
+                    13.,
+                    SOFT,
+                ));
+        }
+        form = form.child(
+            solid(
+                "authenticate",
+                if self.busy { "正在连接…" } else { label },
+                "arrow-right",
+            )
+            .mt(px(6.))
+            .h(px(48.))
+            .when(self.busy, |r| r.opacity(0.65))
+            .on_click(cx.listener(|s, _, _, cx| {
+                s.authenticate(cx);
+                cx.notify();
+            })),
+        );
+        if is_addr {
+            form = form.child(
+                row()
+                    .justify_center()
+                    .gap(px(7.))
+                    .child(icon("check", 15., SOFT))
+                    .child(text("验证成功后，本机会记住该地址", 13., SOFT)),
+            );
+        } else {
+            form = form.child(
+                button("mode")
+                    .h(px(32.))
+                    .child(text(
+                        if register {
+                            "已有账号？去登录"
+                        } else {
+                            "还没有账号？注册账号"
+                        },
+                        14.,
+                        MINT,
+                    ))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        if !s.busy {
+                            s.page = if register {
+                                Page::Login
+                            } else {
+                                Page::Register
+                            };
+                            s.error.clear();
+                            clear(&s.password, w, cx);
+                            focus(&s.username, w, cx);
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        if !self.error.is_empty() {
+            form = form.child(text(self.error.clone(), 13., RED));
+        }
+        cover(form)
+    }
+    fn rail(&self, cx: &mut Context<Self>) -> Div {
+        let mut servers = col()
+            .id("servers")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap(px(13.))
+            .items_center()
+            .w_full();
+        for v in &self.data.servers {
+            let n = id(v);
+            let name = st(v, "name");
+            let chosen = self.data.server == n;
+            let index = n as usize % 4;
+            servers = servers.child(
+                button(("server", n as usize))
+                    .size(px(45.))
+                    .rounded(px(if chosen { 13. } else { 23. }))
+                    .bg(rgb(TINT[index]))
+                    .when(chosen, |s| s.border_2().border_color(rgb(MINT)))
+                    .child(bold(initials(&name), 17., COLORS[index]))
+                    .tooltip(move |w, c| component::tooltip::Tooltip::new(name.clone()).build(w, c))
+                    .on_click(cx.listener(move |s, _, w, cx| s.select(n, 0, w, cx))),
+            );
+        }
+        col()
+            .w(px(76.))
+            .h_full()
+            .bg(rgb(0x0e1013))
+            .flex_shrink_0()
+            .items_center()
+            .py(px(17.))
+            .gap(px(14.))
+            .child(
+                button("home")
+                    .size(px(45.))
+                    .bg(rgb(MINT))
+                    .rounded(px(14.))
+                    .child(bars(BG))
+                    .tooltip(|w, c| component::tooltip::Tooltip::new("好友与私信").build(w, c))
+                    .on_click(cx.listener(|s, _, w, cx| s.select(0, 0, w, cx))),
+            )
+            .child(div().w(px(30.)).h(px(1.)).bg(rgb(EDGE)))
+            .child(
+                servers.child(
+                    button("add-server")
+                        .size(px(45.))
+                        .rounded_full()
+                        .bg(rgb(0x1e3530))
+                        .child(icon("plus", 22., MINT))
+                        .tooltip(|w, c| {
+                            component::tooltip::Tooltip::new("创建或加入社区").build(w, c)
+                        })
+                        .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Community, w, cx))),
+                ),
+            )
+            .child(
+                tool("settings", "settings", "设置与扩展")
+                    .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Settings, w, cx))),
+            )
+    }
+    fn sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let d = &self.data;
+        let server = d.server;
+        let mut area = col()
+            .id("nav")
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
+            .p(px(12.))
+            .gap(px(6.));
+        let mut header = section();
+        if server > 0 {
+            header = header
+                .child(
+                    bold(st(d.community(), "name"), 17., WHITE)
+                        .truncate()
+                        .flex_1(),
+                )
+                .child(
+                    tool("invite", "user-plus", "邀请成员")
+                        .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Invite, w, cx))),
+                );
+            for (kind, title, glyph, dialog) in [
+                ("text", "文字频道", "hash", Dialog::Channel),
+                ("voice", "语音频道", "volume-2", Dialog::Voice),
+            ] {
+                area =
+                    area.child(
+                        row()
+                            .h(px(32.))
+                            .mt(px(9.))
+                            .pl(px(9.))
+                            .child(bold(title, 12., SOFT))
+                            .child(fill())
+                            .when(d.manager(), |r| {
+                                r.child(tool(kind, "plus", "创建频道").on_click(
+                                    cx.listener(move |s, _, w, cx| s.open(dialog, w, cx)),
+                                ))
+                            }),
+                    );
+                for ch in d.channels.iter().filter(|c| c["kind"] == kind) {
+                    let n = id(ch);
+                    let selected = n == d.target;
+                    let fg = if selected { MINT } else { LIGHT };
+                    area = area.child(
+                        button(("ch", n as usize))
+                            .h(px(40.))
+                            .justify_start()
+                            .px(px(11.))
+                            .gap(px(10.))
+                            .when(selected, |s| s.bg(rgb(0x203832)))
+                            .child(icon(glyph, 17., fg))
+                            .child(bold(st(ch, "name"), 14., fg).truncate().flex_1())
+                            .on_click(cx.listener(move |s, _, w, cx| s.select(server, n, w, cx))),
+                    );
+                    if let Some(peers) = ch["participants"].as_array() {
+                        for peer in peers.iter().filter_map(V::as_i64) {
+                            area = area.child(
+                                row()
+                                    .ml(px(29.))
+                                    .flex_shrink_0()
+                                    .h(px(27.))
+                                    .gap(px(8.))
+                                    .child(self.avatar(peer, 22.))
+                                    .child(
+                                        text(st(find(&d.members, peer), "name"), 13., LIGHT)
+                                            .flex_1()
+                                            .truncate(),
+                                    )
+                                    .child(icon("headphones", 14., MINT))
+                                    .pr(px(10.)),
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            header = header
+                .child(bold("Echo", 21., WHITE))
+                .child(fill())
+                .child(badge("个人空间", MINT, 0x203832));
+            area = area
+                .child(
+                    button("contacts")
+                        .h(px(42.))
+                        .justify_start()
+                        .px(px(11.))
+                        .gap(px(10.))
+                        .when(d.target == 0, |r| r.bg(rgb(0x203832)))
+                        .child(icon("users", 18., MINT))
+                        .child(bold("好友", 14., WHITE))
+                        .on_click(cx.listener(|s, _, w, cx| s.select(0, 0, w, cx))),
+                )
+                .child(
+                    row()
+                        .pl(px(10.))
+                        .mt(px(16.))
+                        .child(bold("私信", 12., SOFT))
+                        .child(fill())
+                        .child(
+                            tool("new-contact", "user-plus", "添加好友")
+                                .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Friend, w, cx))),
+                        ),
+                );
+            for f in d.friends.iter().filter(|v| v["status"] == "friend") {
+                let n = id(f);
+                area = area.child(
+                    button(("dm", n as usize))
+                        .h(px(42.))
+                        .justify_start()
+                        .px(px(9.))
+                        .when(d.target == n, |s| s.bg(rgb(BUTTON)))
+                        .child(self.avatar(n, 27.))
+                        .child(text(st(f, "name"), 14., WHITE).truncate().flex_1())
+                        .on_click(cx.listener(move |s, _, w, cx| s.select(0, n, w, cx))),
+                );
+            }
+        }
+        let mut side = col()
+            .w(px(226.))
+            .h_full()
+            .flex_shrink_0()
+            .bg(rgb(PANEL))
+            .border_r_1()
+            .border_color(rgb(EDGE))
+            .child(header)
+            .child(area);
+        if let Some(call) = &self.call {
+            side = side.child(self.call_strip(call, cx));
+        }
+        side.child(
+            row()
+                .h(px(74.))
+                .px(px(15.))
+                .gap(px(11.))
+                .border_t_1()
+                .border_color(rgb(EDGE))
+                .child(self.avatar(id(&self.user), 37.))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(bold(st(&self.user, "name"), 14., WHITE).truncate())
+                        .child(text(
+                            if self.online {
+                                "已连接"
+                            } else {
+                                "正在重试…"
+                            },
+                            12.,
+                            if self.online { MINT } else { RED },
+                        )),
+                )
+                .child(
+                    tool("quick-sound", "headphones", "语音与音频")
+                        .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Sound, w, cx))),
+                )
+                .child(
+                    tool("overlay", "gamepad-2", "游戏浮窗")
+                        .when(self.overlay.is_some(), |s| s.bg(rgb(0x336253)))
+                        .on_click(cx.listener(|s, _, _, cx| s.toggle_overlay(cx))),
+                ),
+        )
+    }
+    fn toggle_overlay(&mut self, cx: &mut Context<Self>) {
+        if self.overlay.take().is_none() {
+            match Overlay::start() {
+                Ok(o) => {
+                    o.update("Echo", &["Ctrl+Alt+O  隐藏或显示".into()]);
+                    self.overlay = Some(o);
+                    self.notify("已开启浮窗，Ctrl+Alt+P 可切换位置");
+                }
+                Err(e) => self.notify(e),
+            }
+        } else {
+            self.notify("游戏浮窗已关闭");
+        }
+        cx.notify();
+    }
+    fn members(&self, cx: &mut Context<Self>) -> Div {
+        let mut members = col()
+            .id("members")
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
+            .gap(px(6.))
+            .p(px(12.));
+        for m in &self.data.members {
+            let n = id(m);
+            members = members.child(
+                button(("member", n as usize))
+                    .h(px(52.))
+                    .justify_start()
+                    .px(px(7.))
+                    .gap(px(11.))
+                    .child(self.avatar(n, 34.))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(bold(st(m, "name"), 14., LIGHT).truncate())
+                            .child(text(
+                                label_role(&st(m, "role")),
+                                11.,
+                                if m["role"] == "member" { SOFT } else { MINT },
+                            )),
+                    )
+                    .on_click(cx.listener(move |s, _, w, cx| s.open(Dialog::Member(n), w, cx))),
+            );
+        }
+        col()
+            .w(px(215.))
+            .h_full()
+            .flex_shrink_0()
+            .bg(rgb(PANEL))
+            .border_l_1()
+            .border_color(rgb(EDGE))
+            .child(section().child(icon("users", 17., SOFT)).child(bold(
+                format!("成员  {}", self.data.members.len()),
+                15.,
+                WHITE,
+            )))
+            .child(members)
+    }
+    fn contacts(&self, cx: &mut Context<Self>) -> Div {
+        let mut people = col()
+            .id("people")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap(px(8.))
+            .px(px(28.))
+            .py(px(22.));
+        for v in &self.data.friends {
+            let n = id(v);
+            let mut line = row()
+                .flex_shrink_0()
+                .h(px(64.))
+                .gap(px(12.))
+                .border_b_1()
+                .border_color(rgb(EDGE))
+                .child(self.avatar(n, 38.))
+                .child(bold(st(v, "name"), 15., WHITE).flex_1().truncate());
+            line = match v["status"].as_str() {
+                Some("incoming") => {
+                    line.child(chip(("accept", n as usize), "check", "接受申请").on_click(
+                        cx.listener(move |s, _, _, cx| {
+                            s.run(json!({"op":"accept_friend","user":n}), cx);
+                            cx.notify();
+                        }),
+                    ))
+                }
+                Some("friend") => line.child(
+                    chip(("chat", n as usize), "messages-square", "发消息")
+                        .on_click(cx.listener(move |s, _, w, cx| s.select(0, n, w, cx))),
+                ),
+                _ => line.child(text("等待对方接受", 13., SOFT)),
+            };
+            people = people.child(line.child(
+                tool(("remove", n as usize), "x", "移除好友或取消申请").on_click(cx.listener(
+                    move |s, _, w, cx| s.open(Dialog::Confirm("remove_friend", n), w, cx),
+                )),
+            ));
+        }
+        if self.data.friends.is_empty() {
+            people = people.child(
+                col()
+                    .gap(px(9.))
+                    .mt(px(17.))
+                    .child(bold("还没有好友", 17., WHITE))
+                    .child(text(
+                        "通过用户名添加好友，互相接受后即可私聊或发送文件。",
+                        14.,
+                        SOFT,
+                    )),
+            );
+        }
+        let actions = row()
+            .px(px(28.))
+            .pt(px(22.))
+            .gap(px(12.))
+            .child(
+                solid("create-server", "创建社区", "plus")
+                    .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Community, w, cx))),
+            )
+            .child(
+                chip("join-server", "log-in", "加入社区")
+                    .h(px(42.))
+                    .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Join, w, cx))),
+            );
+        col()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .child(
+                section()
+                    .px(px(28.))
+                    .child(icon("users", 20., MINT))
+                    .child(bold("好友与申请", 17., WHITE))
+                    .child(fill())
+                    .child(
+                        chip("add-friend", "user-plus", "添加好友")
+                            .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Friend, w, cx))),
+                    ),
+            )
+            .child(actions)
+            .child(people)
+    }
+}
+impl Desk {
+    fn attach(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let pick = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        let revision = self.rev;
+        cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = pick.await {
+                let _ = weak.update(cx, |s, cx| {
+                    if revision == s.rev {
+                        s.file = paths.into_iter().next();
+                        s.error.clear();
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+    fn download(&mut self, file: Id, name: String, cx: &mut Context<Self>) {
+        let mut dir = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
+        if dir.join("Downloads").is_dir() {
+            dir.push("Downloads");
+        }
+        let safe = if name.contains(['/', '\\', ':']) || name.starts_with('.') {
+            "attachment"
+        } else {
+            &name
+        };
+        let pick = cx.prompt_for_new_path(&dir, Some(safe));
+        let client = self.client.clone();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(dest))) = pick.await {
+                let result = executor
+                    .spawn(async move {
+                        let resp = client.rpc(json!({"op":"download","file":file}))?;
+                        let data = STANDARD
+                            .decode(st(&resp, "data"))
+                            .map_err(|_| "附件格式错误".to_owned())?;
+                        std::fs::write(dest, data).map_err(|e| e.to_string())
+                    })
+                    .await;
+                let _ = weak.update(cx, |s, cx| {
+                    s.notify(result.err().unwrap_or("附件已保存".into()));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+    fn chat(&self, cx: &mut Context<Self>) -> Div {
+        let d = &self.data;
+        let channel = d.channel();
+        let n = d.target;
+        let voice = channel["kind"] == "voice";
+        let mut head = section()
+            .px(px(22.))
+            .child(icon(
+                if voice {
+                    "volume-2"
+                } else if d.server == 0 {
+                    "messages-square"
+                } else {
+                    "hash"
+                },
+                19.,
+                MINT,
+            ))
+            .child(bold(st(channel, "name"), 17., WHITE).truncate().flex_1());
+        if voice && !self.in_call() {
+            head = head.child(
+                solid(
+                    "call",
+                    if self.call.is_none() {
+                        "加入语音"
+                    } else {
+                        "返回通话"
+                    },
+                    "headphones",
+                )
+                .h(px(36.))
+                .on_click(cx.listener(move |s, _, w, cx| s.join_or_return(n, w, cx))),
+            );
+        }
+        if d.manager() && n != 0 {
+            head = head.child(tool("delete-channel", "trash", "删除频道").on_click(
+                cx.listener(move |s, _, w, cx| s.open(Dialog::Confirm("delete_channel", n), w, cx)),
+            ));
+        }
+        let mut log = col()
+            .id("history")
+            .flex_1()
+            .min_h_0()
+            .track_scroll(&self.scroll)
+            .overflow_y_scroll()
+            .gap(px(20.))
+            .p(px(23.));
+        if d.messages.len() == 100 || !self.pages.is_empty() {
+            let mut paging = row().gap(px(10.)).justify_center();
+            if d.messages.len() == 100 {
+                let cursor = id(&d.messages[0]);
+                paging = paging.child(chip("older", "arrow-left", "更早消息").on_click(
+                    cx.listener(move |s, _, _, cx| {
+                        if !s.syncing && !s.busy {
+                            s.pages.push(cursor);
+                            s.rev += 1;
+                            s.sync(cx);
+                            cx.notify();
+                        }
+                    }),
+                ));
+            }
+            if !self.pages.is_empty() {
+                paging = paging
+                    .child(
+                        chip("newer", "arrow-right", "较新消息").on_click(cx.listener(
+                            |s, _, _, cx| {
+                                if !s.syncing && !s.busy {
+                                    s.pages.pop();
+                                    s.rev += 1;
+                                    s.sync(cx);
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    )
+                    .child(
+                        chip("latest", "refresh-cw", "回到最新").on_click(cx.listener(
+                            |s, _, _, cx| {
+                                if !s.busy {
+                                    s.pages.clear();
+                                    s.rev += 1;
+                                    s.sync(cx);
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    );
+            }
+            log = log.child(paging);
+        }
+        if d.messages.is_empty() && self.in_call() {
+            log = log.child(text("还没有消息，打个招呼吧", 13., SOFT));
+        } else if d.messages.is_empty() && self.pages.is_empty() {
+            log = log.child(
+                col()
+                    .gap(px(10.))
+                    .py(px(25.))
+                    .child(
+                        row()
+                            .size(px(57.))
+                            .justify_center()
+                            .bg(rgb(0x203832))
+                            .rounded_full()
+                            .child(icon(
+                                if voice {
+                                    "audio-lines"
+                                } else {
+                                    "messages-square"
+                                },
+                                26.,
+                                MINT,
+                            )),
+                    )
+                    .child(bold(
+                        if voice {
+                            "在这里一起说话、共享屏幕"
+                        } else if n == 0 {
+                            "选择或创建一个频道"
+                        } else {
+                            "开始第一段对话"
+                        },
+                        21.,
+                        WHITE,
+                    ))
+                    .child(text(
+                        if voice {
+                            "点击「加入语音」即可在频道内通话和共享屏幕。"
+                        } else {
+                            "发送文字或附件。输入 /help 查看可用命令。"
+                        },
+                        14.,
+                        SOFT,
+                    )),
+            );
+        }
+        for message in &d.messages {
+            let sender = message["sender"].as_i64().unwrap_or_default();
+            let mid = id(message);
+            let t = jiff::Timestamp::from_second(message["time"].as_i64().unwrap_or_default())
+                .map(|x| {
+                    x.to_zoned(jiff::tz::TimeZone::system())
+                        .strftime("%m-%d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            let mut body = col().flex_1().min_w_0().gap(px(5.)).child(
+                row()
+                    .gap(px(11.))
+                    .child(bold(
+                        st(message, "name"),
+                        14.,
+                        COLORS[(sender.saturating_sub(1) as usize) % 4],
+                    ))
+                    .child(text(t, 11., SOFT)),
+            );
+            if !st(message, "text").is_empty() {
+                body = body.child(text(st(message, "text"), 15., 0xe3e6ec));
+            }
+            if let Some(file) = message["file"].as_i64() {
+                let filename = st(message, "filename");
+                body = body.child(
+                    row().child(
+                        button(("file", mid as usize))
+                            .max_w_full()
+                            .bg(rgb(BUTTON))
+                            .h(px(44.))
+                            .px(px(12.))
+                            .child(icon("paperclip", 16., LIGHT))
+                            .child(text(filename.clone(), 14., WHITE).truncate())
+                            .child(icon("download", 17., MINT))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.download(file, filename.clone(), cx)
+                            })),
+                    ),
+                );
+            }
+            log = log.child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .gap(px(13.))
+                    .child(self.avatar(sender, 39.))
+                    .child(body)
+                    .when(sender == id(&self.user) || d.manager(), |r| {
+                        r.child(
+                            tool(("delete", mid as usize), "trash", "删除消息")
+                                .opacity(0.52)
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.open(Dialog::Confirm("delete_message", mid), w, cx)
+                                })),
+                        )
+                    }),
+            );
+        }
+        let mut area = col().flex_1().h_full().min_w_0().child(head).child(log);
+        if n > 0 {
+            if let Some(f) = &self.file {
+                area = area.child(
+                    row()
+                        .px(px(24.))
+                        .gap(px(8.))
+                        .child(icon("paperclip", 17., MINT))
+                        .child(
+                            text(
+                                f.file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .to_string(),
+                                13.,
+                                WHITE,
+                            )
+                            .truncate(),
+                        )
+                        .child(tool("detach", "x", "移除附件").on_click(cx.listener(
+                            |s, _, _, cx| {
+                                if !s.busy {
+                                    s.file = None;
+                                    s.error.clear();
+                                    cx.notify();
+                                }
+                            },
+                        ))),
+                );
+            }
+            area = area.child(
+                row()
+                    .h(px(54.))
+                    .mx(px(20.))
+                    .my(px(17.))
+                    .px(px(10.))
+                    .rounded(px(14.))
+                    .bg(rgb(BUTTON))
+                    .gap(px(8.))
+                    .flex_shrink_0()
+                    .child(
+                        tool("attach", "paperclip", "发送文件，最多 8 MiB")
+                            .on_click(cx.listener(|s, _, _, cx| s.attach(cx))),
+                    )
+                    .child(
+                        fill().child(
+                            Input::new(&self.draft)
+                                .appearance(false)
+                                .readonly(self.busy),
+                        ),
+                    )
+                    .child(
+                        tool("emoji", "face-slightly-smiling", "插入表情")
+                            .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Emoji, w, cx))),
+                    )
+                    .child(
+                        tool("commands", "puzzle", "命令与扩展")
+                            .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Settings, w, cx))),
+                    )
+                    .child(
+                        button("send")
+                            .size(px(36.))
+                            .bg(rgb(MINT))
+                            .child(icon("arrow-up", 20., BG))
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                s.send(w, cx);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        area
+    }
+    fn panel(&self, d: Dialog, cx: &mut Context<Self>) -> Div {
+        let (title, hint, action) = match d {
+            Dialog::Community => (
+                "创建社区",
+                "输入社区名称。创建后自动添加文字和语音频道。",
+                "创建社区",
+            ),
+            Dialog::Join => ("加入社区", "粘贴同一台服务器上的社区邀请码。", "加入社区"),
+            Dialog::Channel => ("新建文字频道", "输入频道名称", "创建文字频道"),
+            Dialog::Voice => (
+                "新建语音频道",
+                "输入频道名称。加入后可语音聊天或共享屏幕。",
+                "创建语音频道",
+            ),
+            Dialog::Friend => ("添加好友", "输入对方的完整用户名。", "发送申请"),
+            Dialog::Sharing => (
+                "共享主屏幕",
+                "将向所有通话成员共享整个主屏幕，包括通知。请先关闭敏感内容。",
+                "",
+            ),
+            Dialog::Sound => ("语音与音频", "", ""),
+            Dialog::Device(input) => (
+                if input {
+                    "选择输入设备"
+                } else {
+                    "选择输出设备"
+                },
+                "",
+                "",
+            ),
+            Dialog::Volume(_) => ("成员音量", "", ""),
+            Dialog::Settings => ("设置与扩展", "", ""),
+            Dialog::Emoji => ("插入表情", "", ""),
+            Dialog::Invite => (
+                "邀请成员",
+                "让朋友连接相同的服务器，在「加入社区」中填写下方邀请码。",
+                "",
+            ),
+            Dialog::Member(_) => ("社区成员", "", ""),
+            Dialog::Confirm(op, _) => (
+                "确认操作",
+                match op {
+                    "remove_friend" => "移除该好友或取消这条申请？",
+                    "delete_message" => "永久删除这条消息及附件？",
+                    "delete_channel" => "永久删除整个频道及消息记录？",
+                    "leave_server" => "离开该社区？重新加入需要邀请码。",
+                    "rotate_invite" => "生成新的社区邀请码？旧码将立即失效。",
+                    _ => "确定将该成员移出社区？",
+                },
+                "确认",
+            ),
+        };
+        let mut card = col()
+            .w(px(if matches!(d, Dialog::Sound | Dialog::Device(_)) {
+                530.
+            } else {
+                440.
+            }))
+            .p(px(24.))
+            .rounded(px(19.))
+            .border_1()
+            .border_color(rgb(0x383b43))
+            .bg(rgb(PANEL))
+            .gap(px(16.))
+            .child(row().child(bold(title, 20., WHITE)).child(fill()).child(
+                tool("dismiss", "x", "关闭").on_click(cx.listener(|s, _, _, cx| {
+                    if !s.busy {
+                        s.modal = None;
+                        s.error.clear();
+                        cx.notify();
+                    }
+                })),
+            ));
+        if !hint.is_empty() {
+            card = card.child(text(hint, 14., LIGHT));
+        }
+        match d {
+            Dialog::Sharing => card = card.child(self.share_options(cx)),
+            Dialog::Sound => card = card.child(self.audio_options(cx)),
+            Dialog::Device(input) => card = card.child(self.device_options(input, cx)),
+            Dialog::Volume(id) => card = card.child(self.peer_options(id, cx)),
+            Dialog::Emoji => {
+                let mut emojis = row().flex_wrap().gap(px(6.));
+                for (i, symbol) in [
+                    "👍", "❤️", "😂", "🎉", "🔥", "👏", "🥰", "👋", "😎", "🎮", "🎧", "✨", "🍿",
+                    "😉", "🤝", "🚀",
+                ]
+                .iter()
+                .copied()
+                .enumerate()
+                {
+                    emojis = emojis.child(
+                        button(("reaction", i))
+                            .size(px(43.))
+                            .child(text(symbol, 23., WHITE))
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.draft.update(cx, |v, cx| {
+                                    v.set_value(format!("{}{symbol}", v.value()), w, cx);
+                                    v.focus(w, cx);
+                                });
+                                s.modal = None;
+                                cx.notify();
+                            })),
+                    );
+                }
+                card = card.child(emojis);
+            }
+            Dialog::Settings => {
+                card = card
+                    .child(
+                        text(
+                            format!("{}   ·   {}", st(&self.user, "name"), self.client.addr),
+                            14.,
+                            LIGHT,
+                        )
+                        .truncate(),
+                    )
+                    .child(
+                        chip("audio-setup", "headphones", "语音与音频")
+                            .h(px(38.))
+                            .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Sound, w, cx))),
+                    )
+                    .child(
+                        chip(
+                            "toggle",
+                            "gamepad-2",
+                            if self.overlay.is_some() {
+                                "关闭游戏浮窗"
+                            } else {
+                                "开启游戏浮窗"
+                            },
+                        )
+                        .on_click(cx.listener(|s, _, _, cx| s.toggle_overlay(cx))),
+                    )
+                    .child(text(
+                        "Ctrl + Alt + O  显示或隐藏　 Ctrl + Alt + P  切换位置",
+                        12.,
+                        SOFT,
+                    ))
+                    .child(bold("聊天命令", 14., WHITE))
+                    .child(
+                        col()
+                            .id("plugin-list")
+                            .max_h(px(174.))
+                            .overflow_y_scroll()
+                            .child(text(self.plugins.help(), 13., LIGHT))
+                            .when(!self.plugin_error.is_empty(), |s| {
+                                s.child(text(self.plugin_error.clone(), 13., RED))
+                            }),
+                    )
+                    .child(
+                        chip("reload", "refresh-cw", "重新加载插件").on_click(cx.listener(
+                            |s, _, _, cx| {
+                                match Plugins::load() {
+                                    Ok(p) => {
+                                        s.plugins = p;
+                                        s.plugin_error.clear();
+                                        s.notify("插件已重新加载");
+                                    }
+                                    Err(e) => s.plugin_error = e,
+                                };
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(chip("logout", "log-out", "退出账号").on_click(cx.listener(
+                        |s, _, _, cx| {
+                            s.logout();
+                            cx.notify();
+                        },
+                    )));
+            }
+            Dialog::Invite => {
+                let invite = st(self.data.community(), "invite");
+                card = card
+                    .child(text(self.client.addr.clone(), 13., SOFT).truncate())
+                    .child(
+                        text(invite.clone(), 14., MINT)
+                            .p(px(12.))
+                            .bg(rgb(BG))
+                            .rounded(px(9.)),
+                    )
+                    .child(solid("copy", "复制邀请码", "copy").on_click(cx.listener(
+                        move |s, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(invite.clone()));
+                            s.notify("已复制邀请码");
+                            s.modal = None;
+                            cx.notify();
+                        },
+                    )));
+                if self.data.manager() {
+                    card = card.child(chip("rotate", "refresh-cw", "更换邀请码").on_click(
+                        cx.listener(|s, _, w, cx| {
+                            s.open(Dialog::Confirm("rotate_invite", 0), w, cx)
+                        }),
+                    ));
+                }
+                if self.data.community()["role"] != "owner" {
+                    card = card.child(chip("leave", "log-out", "退出社区").on_click(cx.listener(
+                        |s, _, w, cx| s.open(Dialog::Confirm("leave_server", 0), w, cx),
+                    )));
+                }
+            }
+            Dialog::Member(n) => {
+                let member = find(&self.data.members, n);
+                let name = st(member, "name");
+                let role = st(member, "role");
+                card = card.child(
+                    row()
+                        .gap(px(12.))
+                        .child(self.avatar(n, 42.))
+                        .child(bold(name.clone(), 16., WHITE).truncate())
+                        .child(badge(label_role(&role), MINT, 0x203832)),
+                );
+                if n != id(&self.user) {
+                    let friend = find(&self.data.friends, n);
+                    if friend["status"] == "friend" {
+                        card = card.child(
+                            chip("dm", "messages-square", "发送私信")
+                                .on_click(cx.listener(move |s, _, w, cx| s.select(0, n, w, cx))),
+                        );
+                    } else if friend.is_null() {
+                        card = card.child(chip("add", "user-plus", "添加好友").on_click(
+                            cx.listener(move |s, _, _, cx| {
+                                s.run(json!({"op":"add_friend","name":name}), cx);
+                                cx.notify();
+                            }),
+                        ));
+                    }
+                    let owner = self.data.community()["role"] == "owner";
+                    if owner {
+                        let promote = role == "member";
+                        card=card.child(chip("set-role","shield",if promote{"设为管理员"}else{"改为普通成员"}).on_click(cx.listener(move|s,_,_,cx|{
+                            s.run(json!({"op":"set_role","server":s.data.server,"user":n,"role":if promote{"admin"}else{"member"}}),cx);cx.notify();
+                        })));
+                    }
+                    if owner || self.data.manager() && role == "member" {
+                        card = card.child(chip("kick", "x", "移出社区").on_click(cx.listener(
+                            move |s, _, w, cx| s.open(Dialog::Confirm("kick", n), w, cx),
+                        )));
+                    }
+                }
+            }
+            Dialog::Confirm(..) => (),
+            _ => card = card.child(field(&self.arg, "pencil", self.busy)),
+        }
+        if !action.is_empty() {
+            card = card.child(
+                solid(
+                    "submit",
+                    if self.busy { "处理中…" } else { action },
+                    "check",
+                )
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.submit(cx);
+                    cx.notify();
+                })),
+            );
+        }
+        if matches!(d, Dialog::Community | Dialog::Join) {
+            let join = d == Dialog::Community;
+            card = card.child(
+                button("switch-dialog")
+                    .h(px(30.))
+                    .child(text(
+                        if join {
+                            "我有邀请码，加入社区"
+                        } else {
+                            "创建新社区"
+                        },
+                        14.,
+                        MINT,
+                    ))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.open(
+                            if join {
+                                Dialog::Join
+                            } else {
+                                Dialog::Community
+                            },
+                            w,
+                            cx,
+                        )
+                    })),
+            );
+        }
+        if !self.error.is_empty() {
+            card = card.child(text(self.error.clone(), 14., RED));
+        }
+        col()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x050609bb))
+            .items_center()
+            .justify_center()
+            .occlude()
+            .child(card)
+    }
+}
+
+impl Render for Desk {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.clear_inputs) {
+            cx.defer_in(w, |s, w, cx| {
+                clear(&s.password, w, cx);
+                clear(&s.draft, w, cx);
+                if s.page == Page::Login {
+                    focus(&s.username, w, cx);
+                }
+            });
+        }
+        let home = self.page == Page::Home;
+        let mut root = col()
+            .size_full()
+            .relative()
+            .font_family("Microsoft YaHei UI")
+            .text_color(rgb(WHITE))
+            .bg(rgb(BG))
+            .child(
+                TitleBar::new()
+                    .bg(rgb(0x141619))
+                    .border_color(rgb(EDGE))
+                    .child(
+                        row()
+                            .gap(px(9.))
+                            .pl(px(6.))
+                            .child(icon("audio-lines", 17., MINT))
+                            .child(text("Echo  社区", 12., WHITE))
+                            .child(badge("0.7", LIGHT, BUTTON)),
+                    ),
+            );
+        if home {
+            let mut content = row().flex_1().min_h_0().w_full();
+            let expanded = self.in_call() && self.call.as_ref().is_some_and(|c| c.expanded);
+            if !expanded {
+                content = content.child(self.rail(cx)).child(self.sidebar(cx));
+            }
+            if self.in_call() {
+                let call = self.call.as_ref().unwrap();
+                content =
+                    content.child(self.voice_view(call, f32::from(w.viewport_size().width), cx));
+                if self.show_chat && !expanded {
+                    content = content.child(
+                        div()
+                            .w(px(307.))
+                            .flex_shrink_0()
+                            .h_full()
+                            .flex()
+                            .border_l_1()
+                            .border_color(rgb(EDGE))
+                            .bg(rgb(PANEL))
+                            .child(self.chat(cx)),
+                    );
+                }
+            } else if self.data.server == 0 && self.data.target == 0 {
+                content = content.child(self.contacts(cx));
+            } else {
+                content = content.child(self.chat(cx));
+                if self.data.server != 0 {
+                    content = content.child(self.members(cx));
+                }
+            }
+            root = root.child(content);
+        } else {
+            root = root.child(div().flex_1().min_h_0().child(self.signin(cx)));
+        }
+        if let Some(d) = self.modal {
+            root = root.child(self.panel(d, cx));
+        }
+        let err = home && self.modal.is_none() && !self.error.is_empty();
+        if !self.info.is_empty() || err {
+            root = root.child(
+                row()
+                    .absolute()
+                    .bottom(px(90.))
+                    .w_full()
+                    .justify_center()
+                    .child(
+                        row()
+                            .max_w(px(540.))
+                            .bg(rgb(0x343940))
+                            .rounded(px(10.))
+                            .px(px(16.))
+                            .py(px(10.))
+                            .child(text(
+                                if err {
+                                    self.error.clone()
+                                } else {
+                                    self.info.clone()
+                                },
+                                14.,
+                                if err { RED } else { WHITE },
+                            ))
+                            .when(err, |r| {
+                                r.child(tool("clear-error", "x", "关闭").on_click(cx.listener(
+                                    |s, _, _, cx| {
+                                        s.error.clear();
+                                        cx.notify();
+                                    },
+                                )))
+                            }),
+                    ),
+            );
+        }
+        root
+    }
+}

@@ -1,0 +1,17 @@
+target/
+/.build/
+/dist*/
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+*.exe
+*.pdb
+*.zip
+__pycache__/
+.env
+.env.*
+/native-screen/vendor/ffmpeg-*.7z
+/native-screen/vendor/ffmpeg-*.tar.xz
+/native-screen/vendor/*.part

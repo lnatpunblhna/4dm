@@ -1,0 +1,1224 @@
+//! Echo's native voice engine. The wire format is one raw 20 ms Opus packet,
+//! 48 kHz mono. The caller owns signaling and the transport.
+use cpal::{
+    Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
+    traits::{DeviceTrait, HostTrait, StreamTrait},
+};
+use opus1::{Application, Bitrate, Channels, OpusDecoder, OpusEncoder, SampleRate, Signal};
+use sonora::{AudioProcessing, Config, StreamConfig as DspStream, config::GainController2};
+use std::{
+    collections::{HashMap, VecDeque},
+    num::NonZeroU32,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    time::{Duration, Instant},
+};
+
+const RATE: u32 = 48_000;
+const BLOCK: usize = 480;
+const SAMPLES: usize = BLOCK * 2;
+const MAX_PACKET: usize = 1275;
+const NOISE: u8 = 1;
+const ECHO: u8 = 2;
+const GAIN: u8 = 4;
+type Block = [f32; BLOCK];
+type Played = Arc<Mutex<Playback>>;
+
+/// Display names which can be passed directly to select_input/select_output.
+/// The default device is a separate UI choice represented by None.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Devices {
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+}
+
+type Endpoints = Vec<(String, Device)>;
+
+fn unique_names<T>(items: &mut [(String, T)]) {
+    // Avoid treating the last remaining duplicate as a previously selected one.
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut used = std::collections::HashSet::new();
+    for group in items.chunk_by_mut(|a, b| a.0 == b.0) {
+        let mut index = if group.len() > 1 { 1 } else { 0 };
+        for (name, _) in group {
+            let base = name.clone();
+            loop {
+                if index > 0 {
+                    *name = format!("{base} ({index})");
+                }
+                index += 1;
+                if used.insert(name.clone()) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+struct Catalog {
+    inputs: Endpoints,
+    outputs: Endpoints,
+}
+
+struct Selection {
+    name: Option<String>,
+    // Pin an explicitly named endpoint for the lifetime of this selection.
+    // Two identical USB headsets can trade enumeration positions on unplug.
+    pinned: Option<Device>,
+}
+impl Selection {
+    fn new(name: Option<&str>) -> Self {
+        Self {
+            name: name.map(str::to_owned),
+            pinned: None,
+        }
+    }
+    fn resolve(
+        &mut self,
+        direction: Direction,
+        catalog: Option<&Catalog>,
+    ) -> Result<Device, String> {
+        let device = direction.resolve(self.name.as_deref(), catalog)?;
+        if let Some(name) = self.name.as_ref() {
+            if let Some(previous) = self.pinned.as_ref() {
+                if !same_device(previous, &device) {
+                    return Err(format!("「{name}」已更换，请重新选择设备"));
+                }
+            } else {
+                self.pinned = Some(device.clone());
+            }
+        }
+        Ok(device)
+    }
+}
+
+impl Catalog {
+    fn scan() -> Result<Self, String> {
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        let devices = cpal::default_host()
+            .devices()
+            .map_err(|e| format!("无法列出音频设备：{e}"))?;
+        for device in devices {
+            let Ok(name) = device.name() else { continue };
+            if device.supports_input() {
+                inputs.push((name.clone(), device.clone()));
+            }
+            if device.supports_output() {
+                outputs.push((name, device));
+            }
+        }
+        unique_names(&mut inputs);
+        unique_names(&mut outputs);
+        Ok(Self { inputs, outputs })
+    }
+    fn names(self) -> Devices {
+        Devices {
+            inputs: self.inputs.into_iter().map(|v| v.0).collect(),
+            outputs: self.outputs.into_iter().map(|v| v.0).collect(),
+        }
+    }
+}
+
+/// Enumerates endpoints without creating a microphone or a loopback stream.
+pub fn devices() -> Result<Devices, String> {
+    Ok(Catalog::scan()?.names())
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Input,
+    Output,
+}
+impl Direction {
+    fn resolve(self, name: Option<&str>, list: Option<&Catalog>) -> Result<Device, String> {
+        let Some(name) = name else {
+            let host = cpal::default_host();
+            return match self {
+                Self::Input => host
+                    .default_input_device()
+                    .ok_or_else(|| "没有可用的默认麦克风".into()),
+                Self::Output => host
+                    .default_output_device()
+                    .ok_or_else(|| "没有可用的默认播放设备".into()),
+            };
+        };
+        let fresh;
+        let catalog = match list {
+            Some(v) => v,
+            None => {
+                fresh = Catalog::scan()?;
+                &fresh
+            }
+        };
+        let (items, label) = match self {
+            Self::Input => (&catalog.inputs, "麦克风"),
+            Self::Output => (&catalog.outputs, "播放设备"),
+        };
+        items
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, d)| d.clone())
+            .ok_or_else(|| format!("找不到{label}「{name}」"))
+    }
+}
+
+// The failure flag belongs to one stream, so an error from an old endpoint
+// cannot invalidate the stream that replaced it.
+struct Endpoint {
+    _stream: Stream,
+    device: Device,
+    failed: Arc<AtomicBool>,
+}
+type Report = Box<dyn FnMut(cpal::StreamError) + Send>;
+
+impl Endpoint {
+    fn open(
+        device: Device,
+        errors: &SyncSender<String>,
+        label: &'static str,
+        start: impl FnOnce(&Device, Report) -> Result<Stream, String>,
+    ) -> Result<Self, String> {
+        let failed = Arc::new(AtomicBool::new(false));
+        let flag = failed.clone();
+        let tx = errors.clone();
+        let report = Box::new(move |e| {
+            if !flag.swap(true, Ordering::Relaxed) {
+                let _ = tx.try_send(format!("{label}异常：{e}"));
+            }
+        });
+        let stream = start(&device, report).map_err(|e| format!("无法启动{label}：{e}"))?;
+        Ok(Self {
+            _stream: stream,
+            device,
+            failed,
+        })
+    }
+
+    fn active_on(&self, device: &Device) -> bool {
+        !self.failed.load(Ordering::Relaxed) && same_device(&self.device, device)
+    }
+}
+fn same_device(previous: &Device, current: &Device) -> bool {
+    #[cfg(windows)]
+    {
+        use cpal::platform::DeviceInner::Wasapi;
+        let (Wasapi(a), Wasapi(b)) = (previous.as_inner(), current.as_inner());
+        // CPAL's WASAPI equality compares IMMDevice IDs, not labels.
+        a == b
+    }
+    #[cfg(not(windows))]
+    {
+        previous.name().ok() == current.name().ok()
+    }
+}
+
+fn percent(value: u16) -> u8 {
+    value.min(200) as u8
+}
+fn scale(percent: u8) -> f32 {
+    f32::from(percent) / 100.
+}
+
+fn config(flags: u8) -> Config {
+    Config {
+        echo_canceller: (flags & ECHO != 0).then(Default::default),
+        noise_suppression: (flags & NOISE != 0).then(Default::default),
+        // Never change the shared hardware microphone volume.
+        gain_controller2: (flags & GAIN != 0).then(|| GainController2 {
+            adaptive_digital: Some(Default::default()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn active(pcm: &[f32]) -> bool {
+    // About -42 dBFS RMS, after noise suppression.
+    pcm.iter().map(|v| v * v).sum::<f32>() > pcm.len() as f32 * 0.008f32.powi(2)
+}
+
+struct Voice {
+    encoder: OpusEncoder,
+    apm: AudioProcessing,
+    flags: u8,
+    packet: [f32; SAMPLES],
+    half: usize,
+    gain: Arc<AtomicU8>,
+}
+impl Voice {
+    fn new(flags: u8, gain: Arc<AtomicU8>) -> Result<Self, String> {
+        let mut encoder = OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip)
+            .map_err(|e| e.to_string())?;
+        encoder.set_bitrate(Bitrate::BitsPerSecond(NonZeroU32::new(40_000).unwrap()));
+        encoder.set_signal(Signal::Voice);
+        encoder.set_complexity(6).map_err(|e| e.to_string())?;
+        let apm = AudioProcessing::builder()
+            .capture_config(DspStream::new(RATE, 1))
+            .render_config(DspStream::new(RATE, 1))
+            .config(config(flags))
+            .build();
+        Ok(Self {
+            encoder,
+            apm,
+            flags,
+            packet: [0.; SAMPLES],
+            half: 0,
+            gain,
+        })
+    }
+    fn process(
+        &mut self,
+        mic: &Block,
+        render: &Block,
+        delay: i32,
+        flags: u8,
+    ) -> Option<(Vec<u8>, bool)> {
+        if self.flags != flags {
+            self.apm.apply_config(config(flags));
+            self.flags = flags;
+        }
+        let output = &mut self.packet[self.half..self.half + BLOCK];
+        if flags & ECHO != 0 {
+            let mut scratch = [0.; BLOCK];
+            self.apm
+                .process_render_f32(&[render], &mut [&mut scratch])
+                .ok()?;
+            let _ = self.apm.set_stream_delay_ms(delay.clamp(0, 500));
+        }
+        self.apm.process_capture_f32(&[mic], &mut [output]).ok()?;
+        self.half += BLOCK;
+        if self.half < SAMPLES {
+            return None;
+        }
+        self.half = 0;
+        // Apply the user's slider after AGC so automatic processing cannot
+        // undo attenuation or restore a microphone set to zero.
+        let gain = scale(self.gain.load(Ordering::Relaxed));
+        for x in &mut self.packet {
+            *x = (*x * gain).clamp(-1., 1.);
+        }
+        let mut encoded = [0; MAX_PACKET];
+        let n = self
+            .encoder
+            .encode(&self.packet, SAMPLES, &mut encoded)
+            .ok()?;
+        Some((encoded[..n].to_vec(), active(&self.packet)))
+    }
+}
+
+struct Track {
+    samples: VecDeque<f32>,
+    gain: f32,
+}
+struct Levels {
+    output: u8,
+    system: u8,
+    peers: HashMap<u64, u8>,
+}
+impl Default for Levels {
+    fn default() -> Self {
+        Self {
+            output: 100,
+            system: 100,
+            peers: HashMap::new(),
+        }
+    }
+}
+impl Levels {
+    fn gain(&self, track: i64) -> f32 {
+        let peer = self
+            .peers
+            .get(&track.unsigned_abs())
+            .copied()
+            .unwrap_or(100);
+        let system = if track < 0 { self.system } else { 100 };
+        scale(peer) * scale(self.output) * scale(system)
+    }
+}
+#[derive(Default)]
+struct Playback {
+    levels: Levels,
+    tracks: HashMap<i64, Track>,
+    // A short ring of actual playout samples, including silence and clipping.
+    reference: VecDeque<f32>,
+    output_ms: i32,
+}
+impl Playback {
+    fn update_gains(&mut self) {
+        for (&id, track) in &mut self.tracks {
+            track.gain = self.levels.gain(id);
+        }
+    }
+    fn volumes(&mut self, output: u16, system: u16) {
+        self.levels.output = percent(output);
+        self.levels.system = percent(system);
+        self.update_gains();
+    }
+    fn peer_volume(&mut self, peer: i64, value: u16) {
+        self.levels
+            .peers
+            .insert(peer.unsigned_abs(), percent(value));
+        self.update_gains();
+    }
+    fn enqueue(&mut self, peer: i64, pcm: &[f32]) {
+        let q = &mut self
+            .tracks
+            .entry(peer)
+            .or_insert_with(|| Track {
+                samples: VecDeque::with_capacity(5 * SAMPLES),
+                gain: self.levels.gain(peer),
+            })
+            .samples;
+        // Limit accumulated delay after a network stall. A packet remains
+        // available to bridge a late callback when the queue is trimmed.
+        if q.len() > 4 * SAMPLES {
+            q.drain(..q.len() - SAMPLES);
+        }
+        q.extend(pcm.iter().copied());
+    }
+    fn next(&mut self) -> f32 {
+        let x = self
+            .tracks
+            .values_mut()
+            .filter_map(|track| track.samples.pop_front().map(|x| x * track.gain))
+            .sum::<f32>()
+            .clamp(-1., 1.);
+        if self.reference.len() >= BLOCK * 4 {
+            self.reference.pop_front();
+        }
+        self.reference.push_back(x);
+        x
+    }
+    fn render_reference(&mut self) -> (Block, i32) {
+        let mut out = [0.; BLOCK];
+        let lag = self.reference.len().saturating_sub(BLOCK) as i32 / 48;
+        for sample in &mut out {
+            if let Some(x) = self.reference.pop_front() {
+                *sample = x
+            } else {
+                break;
+            }
+        }
+        // The AEC analyzes at capture time; subtract time already spent in the ring.
+        (out, self.output_ms - lag)
+    }
+}
+struct Microphone {
+    endpoint: Endpoint,
+    packets: Receiver<(Vec<u8>, bool, Instant)>,
+    last: Option<Instant>,
+}
+
+struct Loopback {
+    endpoint: Endpoint,
+    packets: Receiver<(Vec<u8>, Instant)>,
+}
+fn music_encoder() -> Result<OpusEncoder, String> {
+    let mut encoder = OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Audio)
+        .map_err(|e| e.to_string())?;
+    encoder.set_signal(Signal::Music);
+    encoder.set_bitrate(Bitrate::BitsPerSecond(NonZeroU32::new(80_000).unwrap()));
+    encoder.set_complexity(6).map_err(|e| e.to_string())?;
+    Ok(encoder)
+}
+
+// Continuous sample conversion, retaining fractional phase across callbacks.
+struct Resample {
+    phase: u32,
+    previous: f32,
+}
+impl Resample {
+    fn push(&mut self, current: f32, source: u32, mut emit: impl FnMut(f32)) {
+        self.phase += RATE;
+        while self.phase >= source {
+            self.phase -= source;
+            emit(current + (self.previous - current) * (self.phase as f32 / RATE as f32));
+        }
+        self.previous = current;
+    }
+}
+
+fn output<T: SizedSample + FromSample<f32>>(
+    device: &Device,
+    cfg: &StreamConfig,
+    played: Played,
+    report: Report,
+) -> Result<Stream, String> {
+    let channels = cfg.channels as usize;
+    let rate = cfg.sample_rate.0;
+    let mut phase = rate;
+    let (mut x0, mut x1) = (0., 0.);
+    let stream = device
+        .build_output_stream(
+            cfg,
+            move |data: &mut [T], info| {
+                let Ok(mut q) = played.try_lock() else {
+                    data.fill(T::EQUILIBRIUM);
+                    return;
+                };
+                let ts = info.timestamp();
+                q.output_ms = ts
+                    .playback
+                    .duration_since(&ts.callback)
+                    .unwrap_or(Duration::from_millis(10))
+                    .as_millis() as i32;
+                for dst in data.chunks_exact_mut(channels) {
+                    while phase >= rate {
+                        x0 = x1;
+                        x1 = q.next();
+                        phase -= rate;
+                    }
+                    let y = x0 + (x1 - x0) * (phase as f32 / rate as f32);
+                    dst.fill(T::from_sample(y));
+                    phase += RATE;
+                }
+            },
+            report,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
+type Captured = (Block, i32, Instant);
+
+fn input<T: SizedSample>(
+    device: &Device,
+    cfg: &StreamConfig,
+    tx: SyncSender<Captured>,
+    report: Report,
+) -> Result<Stream, String>
+where
+    f32: FromSample<T>,
+{
+    let channels = cfg.channels as usize;
+    let rate = cfg.sample_rate.0;
+    let mut block = [0.; BLOCK];
+    let mut cursor = 0;
+    let mut resample = Resample {
+        phase: 0,
+        previous: 0.,
+    };
+    let stream = device
+        .build_input_stream(
+            cfg,
+            move |data: &[T], info| {
+                let ts = info.timestamp();
+                let lag = ts
+                    .callback
+                    .duration_since(&ts.capture)
+                    .unwrap_or(Duration::from_millis(10))
+                    .as_millis() as i32;
+                for src in data.chunks_exact(channels) {
+                    let x = src.iter().map(|s| f32::from_sample(*s)).sum::<f32>() / channels as f32;
+                    resample.push(x.clamp(-1., 1.), rate, |v| {
+                        block[cursor] = v;
+                        cursor += 1;
+                        if cursor == BLOCK {
+                            let _ = tx.try_send((block, lag, Instant::now()));
+                            cursor = 0;
+                        }
+                    });
+                }
+            },
+            report,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
+// Common WASAPI shared-mode and integer endpoint formats.
+macro_rules! stream {
+    ($build:ident,$device:ident,$cfg:ident,$sender:expr,$errors:expr) => {
+        match $cfg.sample_format() {
+            SampleFormat::F32 => $build::<f32>($device, &$cfg.config(), $sender, $errors),
+            SampleFormat::I16 => $build::<i16>($device, &$cfg.config(), $sender, $errors),
+            SampleFormat::I32 => $build::<i32>($device, &$cfg.config(), $sender, $errors),
+            SampleFormat::U16 => $build::<u16>($device, &$cfg.config(), $sender, $errors),
+            other => Err(format!("不支持的音频设备格式 {other:?}")),
+        }
+    };
+}
+
+pub struct Audio {
+    mic: Option<Microphone>,
+    system: Option<Loopback>,
+    speaker: Option<Endpoint>,
+    input: Selection,
+    output: Selection,
+    scan_failed: bool,
+    gain: Arc<AtomicU8>,
+    flags: Arc<AtomicU8>,
+    deaf: bool,
+    played: Played,
+    decoders: HashMap<i64, OpusDecoder>,
+    errors: SyncSender<String>,
+    events: Receiver<String>,
+}
+impl Audio {
+    /// Start playback only. No capture device is touched until mic(true).
+    pub fn new() -> Result<Self, String> {
+        Self::new_with_output(None)
+    }
+    pub fn new_with_output(name: Option<&str>) -> Result<Self, String> {
+        let mut audio = Self::detached(None, None);
+        audio.select_output(name)?;
+        Ok(audio)
+    }
+    /// Keep the chosen routes even when the output device is unplugged.
+    /// No capture will start until the caller explicitly enables it.
+    pub fn configured(input: Option<&str>, output: Option<&str>) -> Self {
+        let mut audio = Self::detached(input, output);
+        let _ = audio.refresh(true);
+        audio
+    }
+    fn detached(input: Option<&str>, output: Option<&str>) -> Self {
+        let played = Arc::new(Mutex::new(Playback {
+            reference: VecDeque::with_capacity(4 * BLOCK),
+            ..Default::default()
+        }));
+        let (errors, events) = mpsc::sync_channel(8);
+        Self {
+            mic: None,
+            system: None,
+            speaker: None,
+            input: Selection::new(input),
+            output: Selection::new(output),
+            scan_failed: false,
+            gain: Arc::new(AtomicU8::new(100)),
+            flags: Arc::new(AtomicU8::new(NOISE | ECHO | GAIN)),
+            deaf: false,
+            played,
+            decoders: HashMap::new(),
+            errors,
+            events,
+        }
+    }
+
+    pub fn mic_enabled(&self) -> bool {
+        self.mic.is_some()
+    }
+    pub fn system_enabled(&self) -> bool {
+        self.system.is_some()
+    }
+
+    /// Change voice output only. The separately consented loopback still
+    /// captures the system's default render endpoint.
+    pub fn select_output(&mut self, name: Option<&str>) -> Result<(), String> {
+        self.output = Selection::new(name);
+        self.route_output(None)
+    }
+    fn route_output(&mut self, catalog: Option<&Catalog>) -> Result<(), String> {
+        let result = self
+            .output
+            .resolve(Direction::Output, catalog)
+            .and_then(|d| self.bind_output(d));
+        if result.is_err() {
+            self.speaker = None;
+            let mut playback = self.played.lock().unwrap();
+            playback.tracks.clear();
+            playback.reference.clear();
+        }
+        result
+    }
+    fn bind_output(&mut self, device: Device) -> Result<(), String> {
+        if self.speaker.as_ref().is_some_and(|s| s.active_on(&device)) {
+            return Ok(());
+        }
+        // Never let two endpoint callbacks consume the same playback queue.
+        self.speaker = None;
+        let endpoint = Endpoint::open(device, &self.errors, "播放设备", |device, report| {
+            let cfg = device.default_output_config().map_err(|e| e.to_string())?;
+            stream!(output, device, cfg, self.played.clone(), report)
+        })?;
+        self.speaker = Some(endpoint);
+        self.played.lock().unwrap().reference.clear();
+        Ok(())
+    }
+
+    /// With the mic off, selection only validates a label. It must never
+    /// create a stream, including when the user picks the default endpoint.
+    pub fn select_input(&mut self, name: Option<&str>) -> Result<(), String> {
+        self.choose_input(name, None)
+    }
+    fn choose_input(
+        &mut self,
+        name: Option<&str>,
+        catalog: Option<&Catalog>,
+    ) -> Result<(), String> {
+        self.input = Selection::new(name);
+        if !self.mic_enabled() {
+            if name.is_some() {
+                self.input.resolve(Direction::Input, catalog)?;
+            }
+            return Ok(());
+        }
+        self.route_input(catalog)
+    }
+    fn route_input(&mut self, catalog: Option<&Catalog>) -> Result<(), String> {
+        let result = self
+            .input
+            .resolve(Direction::Input, catalog)
+            .and_then(|d| self.bind_input(d));
+        if result.is_err() {
+            self.mic = None;
+        }
+        result
+    }
+
+    /// All three controls are linear 0–200 percent, unity at 100.
+    pub fn volumes(&mut self, mic: u16, output: u16, system: u16) {
+        self.gain.store(percent(mic), Ordering::Relaxed);
+        self.played.lock().unwrap().volumes(output, system);
+    }
+    /// Adjust both remote tracks of a participant, without scaling other peers.
+    pub fn peer_volume(&mut self, peer: i64, value: u16) {
+        self.played.lock().unwrap().peer_volume(peer, value);
+    }
+
+    /// Reconcile hot-plug events. Only playback retries while disconnected.
+    /// A failed capture is closed until the caller explicitly starts it again.
+    pub fn refresh_devices(&mut self) -> Result<Devices, String> {
+        self.refresh(false)
+    }
+    fn refresh(&mut self, initial: bool) -> Result<Devices, String> {
+        let catalog = Catalog::scan().inspect_err(|e| {
+            if !self.scan_failed {
+                self.scan_failed = true;
+                let _ = self.errors.try_send(e.clone());
+            }
+        })?;
+        self.scan_failed = false;
+        self.reconcile(&catalog, initial);
+        Ok(catalog.names())
+    }
+    fn reconcile(&mut self, catalog: &Catalog, initial: bool) {
+        self.refresh_capture(catalog);
+        let was_playing = self.speaker.is_some();
+        if let Err(e) = self.route_output(Some(catalog)) {
+            if initial || was_playing {
+                let _ = self.errors.try_send(format!("{e}，正在等待播放设备恢复"));
+            }
+        } else if !initial && !was_playing {
+            let _ = self.errors.try_send("音频播放已恢复".into());
+        }
+    }
+    fn refresh_capture(&mut self, catalog: &Catalog) {
+        if self.mic_enabled()
+            && let Err(e) = self.route_input(Some(catalog))
+        {
+            let _ = self
+                .errors
+                .try_send(format!("{e}，麦克风已关闭，请重新开启"));
+        }
+        if self.system_enabled() {
+            let result = Direction::Output
+                .resolve(None, Some(catalog))
+                .and_then(|d| self.bind_loopback(d));
+            if let Err(e) = result {
+                self.system = None;
+                let _ = self.errors.try_send(format!("{e}，已停止共享系统声音"));
+            }
+        }
+    }
+
+    pub fn mic(&mut self, enabled: bool) -> Result<(), String> {
+        if !enabled {
+            // Dropping the capture stream also disconnects its worker. Its
+            // outgoing queue cannot be reused after unmuting.
+            self.mic = None;
+            return Ok(());
+        }
+        if self.mic.is_some() {
+            return Ok(());
+        }
+        self.route_input(None)
+    }
+
+    fn bind_input(&mut self, device: Device) -> Result<(), String> {
+        if self
+            .mic
+            .as_ref()
+            .is_some_and(|m| m.endpoint.active_on(&device))
+        {
+            return Ok(());
+        }
+        self.mic = None;
+        let cfg = device
+            .default_input_config()
+            .map_err(|e| format!("无法读取麦克风格式：{e}"))?;
+        let (tx, rx) = mpsc::sync_channel::<Captured>(5);
+        let (encoded, packets) = mpsc::sync_channel(5);
+        let (ready, init) = mpsc::sync_channel(1);
+        let flags = self.flags.clone();
+        let gain = self.gain.clone();
+        let played = self.played.clone();
+        played.lock().unwrap().reference.clear();
+        std::thread::Builder::new()
+            .name("echo-opus".into())
+            .stack_size(4 * 1024 * 1024)
+            .spawn(move || {
+                let mut dsp = match Voice::new(flags.load(Ordering::Relaxed), gain) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = ready.send(Err(e));
+                        return;
+                    }
+                };
+                if ready.send(Ok(())).is_err() {
+                    return;
+                }
+                while let Ok((block, capture_ms, when)) = rx.recv() {
+                    let (render, output_ms) = played.lock().unwrap().render_reference();
+                    let delay = output_ms + capture_ms + when.elapsed().as_millis() as i32;
+                    if let Some((packet, speaking)) =
+                        dsp.process(&block, &render, delay, flags.load(Ordering::Relaxed))
+                        && let Err(mpsc::TrySendError::Disconnected(_)) =
+                            encoded.try_send((packet, speaking, when))
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        init.recv().map_err(|_| "无法启动音频处理线程")??;
+        let endpoint = Endpoint::open(device, &self.errors, "麦克风", |device, report| {
+            stream!(input, device, cfg, tx, report)
+        })?;
+        self.mic = Some(Microphone {
+            endpoint,
+            packets,
+            last: None,
+        });
+        Ok(())
+    }
+
+    /// Opt-in Windows WASAPI loopback, independent of the microphone.
+    /// This taps the entire default output, including calls and notifications.
+    /// The owner must disable it when screen sharing ends.
+    pub fn system_audio(&mut self, on: bool) -> Result<(), String> {
+        if !on {
+            self.system = None;
+            return Ok(());
+        }
+        if self.system.is_some() {
+            return Ok(());
+        }
+        if !cfg!(windows) {
+            return Err("系统声音共享需要 Windows WASAPI".into());
+        }
+        self.bind_loopback(Direction::Output.resolve(None, None)?)
+    }
+    fn bind_loopback(&mut self, device: Device) -> Result<(), String> {
+        if self
+            .system
+            .as_ref()
+            .is_some_and(|s| s.endpoint.active_on(&device))
+        {
+            return Ok(());
+        }
+        let cfg = device.default_output_config().map_err(|e| e.to_string())?;
+        let (tx, rx) = mpsc::sync_channel::<Captured>(5);
+        let (encoded, packets) = mpsc::sync_channel(5);
+        let mut encoder = music_encoder()?;
+        std::thread::Builder::new()
+            .name("echo-loopback".into())
+            .stack_size(4 * 1024 * 1024)
+            .spawn(move || {
+                let mut frame = [0.; SAMPLES];
+                let mut buffer = [0; MAX_PACKET];
+                while let Ok((first, _, time)) = rx.recv() {
+                    let Ok((second, _, _)) = rx.recv() else {
+                        break;
+                    };
+                    frame[..BLOCK].copy_from_slice(&first);
+                    frame[BLOCK..].copy_from_slice(&second);
+                    if let Ok(n) = encoder.encode(&frame, SAMPLES, &mut buffer)
+                        && let Err(mpsc::TrySendError::Disconnected(_)) =
+                            encoded.try_send((buffer[..n].to_vec(), time))
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        // CPAL activates AUDCLNT_STREAMFLAGS_LOOPBACK for a capture stream
+        // built on a WASAPI render endpoint.
+        let endpoint = Endpoint::open(device, &self.errors, "系统声音", |device, report| {
+            stream!(input, device, cfg, tx, report)
+        })?;
+        self.system = Some(Loopback { endpoint, packets });
+        Ok(())
+    }
+
+    pub fn poll_system(&mut self) -> Option<Vec<u8>> {
+        let system = self.system.as_ref()?;
+        while let Ok((packet, time)) = system.packets.try_recv() {
+            if time.elapsed().as_millis() <= 120 {
+                return Some(packet);
+            }
+        }
+        None
+    }
+
+    pub fn options(&mut self, noise: bool, aec: bool, agc: bool) {
+        self.flags.store(
+            (noise as u8) * NOISE | (aec as u8) * ECHO | (agc as u8) * GAIN,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn deafen(&mut self, deaf: bool) {
+        self.deaf = deaf;
+        if deaf {
+            self.played.lock().unwrap().tracks.clear();
+        }
+    }
+
+    pub fn poll(&mut self) -> Option<Vec<u8>> {
+        let mic = self.mic.as_mut()?;
+        while let Ok((packet, voice, t)) = mic.packets.try_recv() {
+            if t.elapsed().as_millis() > 120 {
+                continue;
+            }
+            if voice {
+                mic.last = Some(t);
+            }
+            return Some(packet);
+        }
+        None
+    }
+
+    pub fn speaking(&self) -> bool {
+        self.mic
+            .as_ref()
+            .and_then(|m| m.last)
+            .is_some_and(|t| t.elapsed().as_millis() < 240)
+    }
+
+    pub fn receive(&mut self, peer: i64, opus: &[u8]) -> bool {
+        if opus.is_empty() || opus.len() > MAX_PACKET {
+            return false;
+        }
+        // The call only forwards tracks of current members and removes both
+        // tracks on leave. Allocate one decoder per active track on demand.
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.decoders.entry(peer) {
+            let Ok(dec) = OpusDecoder::new(SampleRate::Hz48000, Channels::Mono) else {
+                return false;
+            };
+            entry.insert(dec);
+        }
+        let mut pcm = [0.; SAMPLES];
+        let decoder = self.decoders.get_mut(&peer).unwrap();
+        if !matches!(decoder.decode(opus, SAMPLES, &mut pcm), Ok(SAMPLES)) {
+            return false;
+        }
+        if !self.deaf && self.speaker.is_some() {
+            self.played.lock().unwrap().enqueue(peer, &pcm);
+        }
+        active(&pcm)
+    }
+
+    pub fn remove(&mut self, peer: i64) {
+        self.decoders.remove(&peer);
+        let mut play = self.played.lock().unwrap();
+        play.tracks.remove(&peer);
+        if peer > 0 {
+            play.levels.peers.remove(&peer.unsigned_abs());
+            play.update_gains();
+        }
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.events.try_recv().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn tone(offset: usize, hz: f32) -> Block {
+        std::array::from_fn(|i| {
+            0.25 * ((offset + i) as f32 * std::f32::consts::TAU * hz / RATE as f32).sin()
+        })
+    }
+    fn energy(block: &[f32]) -> f32 {
+        block.iter().map(|v| v * v).sum::<f32>() / block.len() as f32
+    }
+    fn noise(seed: &mut u32, amplitude: f32) -> Block {
+        std::array::from_fn(|_| {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (*seed as i32 as f32 / i32::MAX as f32) * amplitude
+        })
+    }
+    #[test]
+    fn device_labels_disambiguate_duplicates_and_numbered_devices() {
+        let mut list = [
+            ("麦克风 (1)".to_string(), 1),
+            ("麦克风".to_string(), 2),
+            ("麦克风".to_string(), 3),
+            ("USB".to_string(), 4),
+        ];
+        unique_names(&mut list);
+        assert_eq!(list[0], ("USB".into(), 4));
+        assert_eq!(list[1], ("麦克风 (1)".into(), 2));
+        assert_eq!(list[2], ("麦克风 (2)".into(), 3));
+        assert_eq!(list[3], ("麦克风 (1) (1)".into(), 1));
+    }
+    #[test]
+    fn muted_refresh_and_selection_never_start_capture_or_fall_back() {
+        let mut audio = Audio::detached(Some("USB"), None);
+        let empty = Catalog {
+            inputs: vec![],
+            outputs: vec![],
+        };
+        audio.mic(false).unwrap();
+        audio.refresh_capture(&empty);
+        assert_eq!(audio.input.name.as_deref(), Some("USB"));
+        assert!(audio.choose_input(Some("不存在"), Some(&empty)).is_err());
+        assert_eq!(audio.input.name.as_deref(), Some("不存在"));
+        audio.select_input(None).unwrap();
+        assert_eq!(audio.input.name, None);
+        audio.options(true, true, true);
+        audio.volumes(200, 50, 0);
+        audio.peer_volume(5, 25);
+        audio.refresh_capture(&empty);
+        assert!(!audio.mic_enabled() && !audio.system_enabled());
+        assert!(!audio.speaking() && audio.poll().is_none() && audio.poll_system().is_none());
+        assert!(audio.take_error().is_none());
+    }
+    #[test]
+    fn offline_output_stays_silent_and_does_not_touch_input() {
+        let empty = Catalog {
+            inputs: vec![],
+            outputs: vec![],
+        };
+        let mut audio = Audio::detached(Some("麦克风A"), Some("耳机B"));
+        audio.reconcile(&empty, true);
+        let message = audio.take_error().unwrap();
+        assert!(message.contains("耳机B") && !message.contains("麦克风A"));
+        assert!(!audio.mic_enabled() && !audio.system_enabled() && audio.speaker.is_none());
+        assert!(audio.take_error().is_none());
+        audio.reconcile(&empty, false);
+        assert_eq!(audio.output.name.as_deref(), Some("耳机B"));
+        assert_eq!(audio.input.name.as_deref(), Some("麦克风A"));
+        assert!(audio.take_error().is_none());
+        {
+            let mut play = audio.played.lock().unwrap();
+            play.enqueue(3, &[0.5; SAMPLES]);
+            play.next();
+        }
+        audio.output = Selection::new(Some("耳机C"));
+        assert!(audio.route_output(Some(&empty)).is_err());
+        assert_eq!(audio.output.name.as_deref(), Some("耳机C"));
+        let play = audio.played.lock().unwrap();
+        assert!(play.tracks.is_empty() && play.reference.is_empty());
+    }
+    #[test]
+    fn levels_apply_to_queued_and_future_tracks_and_echo_reference() {
+        let mut audio = Audio::detached(None, None);
+        {
+            let mut mix = audio.played.lock().unwrap();
+            mix.enqueue(1, &[0.25; SAMPLES]);
+            mix.enqueue(2, &[0.5; SAMPLES]);
+        }
+        audio.volumes(100, 50, 25);
+        audio.peer_volume(1, 200);
+        audio.peer_volume(2, 0);
+        {
+            let mut mix = audio.played.lock().unwrap();
+            mix.enqueue(-1, &[0.25; SAMPLES]);
+            mix.enqueue(-2, &[0.5; SAMPLES]);
+            for _ in 0..BLOCK {
+                assert_eq!(mix.next(), 0.3125);
+            }
+            assert_eq!(mix.render_reference().0, [0.3125; BLOCK]);
+        }
+        audio.volumes(0, 500, 0);
+        assert_eq!(audio.played.lock().unwrap().next(), 1.);
+        audio.volumes(100, 0, 200);
+        assert_eq!(audio.played.lock().unwrap().next(), 0.);
+        audio.deafen(true);
+        audio.volumes(100, 100, 100);
+        audio.deafen(false);
+        let mut mix = audio.played.lock().unwrap();
+        assert_eq!(mix.next(), 0.);
+        mix.enqueue(1, &[0.25]);
+        assert_eq!(mix.next(), 0.5);
+        drop(mix);
+        audio.remove(1);
+        let mut mix = audio.played.lock().unwrap();
+        mix.enqueue(1, &[0.25]);
+        assert_eq!(mix.next(), 0.25);
+    }
+    #[test]
+    fn microphone_volume_tracks_live_slider_after_processing() {
+        let mut audio = Audio::detached(None, None);
+        let mut voice = Voice::new(0, audio.gain.clone()).unwrap();
+        for (value, expected) in [(100, 0.25), (50, 0.125), (0, 0.), (999, 0.5)] {
+            audio.volumes(value, 100, 100);
+            voice.process(&[0.25; BLOCK], &[0.; BLOCK], 0, 0);
+            let (_, speaks) = voice.process(&[0.25; BLOCK], &[0.; BLOCK], 0, 0).unwrap();
+            assert_eq!(speaks, value != 0);
+            assert_eq!(voice.packet, [expected; SAMPLES]);
+        }
+        audio.volumes(0, 100, 100);
+        for _ in 0..10 {
+            voice.process(&[0.5; BLOCK], &[0.; BLOCK], 0, GAIN);
+        }
+        assert_eq!(voice.packet, [0.; SAMPLES]);
+        assert!(!audio.mic_enabled());
+    }
+    #[test]
+    fn decodes_many_members_and_reclaims_their_tracks() {
+        let mut audio = Audio::detached(None, None);
+        let mut voice = Voice::new(0, audio.gain.clone()).unwrap();
+        let mut mix = Playback::default();
+        for i in 1..=16 {
+            voice.process(&tone(0, 400.), &[0.; BLOCK], 0, 0);
+            let (packet, _) = voice
+                .process(&tone(BLOCK, 400.), &[0.; BLOCK], 0, 0)
+                .unwrap();
+            assert!(audio.receive(i, &packet), "voice {i}");
+            mix.enqueue(i, &[0.025; SAMPLES]);
+            if i == 16 {
+                assert!(audio.receive(-i, &packet), "screen audio");
+            }
+        }
+        assert_eq!(audio.decoders.len(), 17);
+        assert!((mix.next() - 0.4).abs() < 0.0001);
+        for i in 1..=16 {
+            audio.remove(i);
+            audio.remove(-i);
+        }
+        assert!(audio.decoders.is_empty());
+    }
+    #[test]
+    fn raw_opus_48k_roundtrip_preserves_tone_frequency_and_duration() {
+        let mut voice = Voice::new(0, Arc::new(AtomicU8::new(100))).unwrap();
+        let mut decoder = OpusDecoder::new(SampleRate::Hz48000, Channels::Mono).unwrap();
+        let mut all = vec![];
+        for i in 0..100 {
+            let block = tone(i * BLOCK, 400.);
+            let result = voice.process(&block, &[0.; BLOCK], 10, 0);
+            if i % 2 == 0 {
+                assert!(result.is_none());
+                continue;
+            }
+            let (packet, active) = result.unwrap();
+            assert!(active && !packet.is_empty() && packet.len() < SAMPLES);
+            let mut out = [0.; SAMPLES];
+            assert_eq!(decoder.decode(&packet, SAMPLES, &mut out).unwrap(), SAMPLES);
+            all.extend_from_slice(&out);
+        }
+        assert_eq!(all.len(), 48_000);
+        let crossings = all.windows(2).filter(|p| p[0] < 0. && p[1] >= 0.).count();
+        assert!((390..=415).contains(&crossings), "{crossings}");
+        assert!(energy(&all) > 0.01);
+    }
+    #[test]
+    fn input_conversion_has_no_cumulative_clock_drift() {
+        for rate in [16000, 44100, 48000, 96000] {
+            let mut resampler = Resample {
+                phase: 0,
+                previous: 0.,
+            };
+            let mut count = 0;
+            for _ in 0..rate {
+                resampler.push(0.5, rate, |v| {
+                    assert!((0.0..=0.5).contains(&v));
+                    count += 1;
+                });
+            }
+            assert_eq!(count, RATE);
+        }
+    }
+    #[test]
+    fn synthetic_system_audio_is_opus_and_never_needs_a_microphone() {
+        let mut encoder = music_encoder().unwrap();
+        let mut decoder = OpusDecoder::new(SampleRate::Hz48000, Channels::Mono).unwrap();
+        let mut buf = [0; MAX_PACKET];
+        let mut output = [0.; SAMPLES];
+        let mut frame = [0.; SAMPLES];
+        for i in 0..25 {
+            frame[..BLOCK].copy_from_slice(&tone(i * SAMPLES, 1600.));
+            frame[BLOCK..].copy_from_slice(&tone(i * SAMPLES + BLOCK, 1600.));
+            let n = encoder.encode(&frame, SAMPLES, &mut buf).unwrap();
+            assert_eq!(
+                decoder.decode(&buf[..n], SAMPLES, &mut output).unwrap(),
+                SAMPLES
+            );
+            assert!(active(&output));
+        }
+    }
+    #[test]
+    fn playback_keeps_tracks_separate_and_supplies_clipped_echo_reference() {
+        let mut mix = Playback::default();
+        for _ in 0..20 {
+            mix.enqueue(7, &[0.75; SAMPLES]);
+        }
+        assert!(mix.tracks[&7].samples.len() <= SAMPLES * 5);
+        mix.enqueue(11, &[0.5; SAMPLES]);
+        for _ in 0..BLOCK {
+            assert_eq!(mix.next(), 1.);
+        }
+        assert_eq!(mix.render_reference().0, [1.; BLOCK]);
+        mix.tracks.remove(&7);
+        assert_eq!(mix.next(), 0.5);
+    }
+    #[test]
+    fn real_audio_processing_reduces_correlated_echo_and_background_noise() {
+        let mut voice = Voice::new(ECHO, Arc::new(AtomicU8::new(100))).unwrap();
+        let mut seed = 99;
+        let mut history = VecDeque::from([[0.; BLOCK]; 4]);
+        let mut echo = 0.;
+        let mut input = 0.;
+        for n in 0..360 {
+            let far = noise(&mut seed, 0.17);
+            let near = history.pop_front().unwrap().map(|x| x * 0.57);
+            history.push_back(far);
+            let result = voice.process(&near, &far, 40, ECHO);
+            if result.is_some() && n > 250 {
+                echo += energy(&voice.packet);
+                input += energy(&near);
+            }
+        }
+        eprintln!("AEC3 suppression {:.1} dB", 10. * (input / echo).log10());
+        assert!(echo < input * 0.4, "{echo} {input}");
+
+        let mut suppress = 0.;
+        let mut raw = 0.;
+        for i in 0..200 {
+            let near = noise(&mut seed, 0.008);
+            let result = voice.process(&near, &[0.; BLOCK], 0, NOISE);
+            if result.is_some() && i > 150 {
+                suppress += energy(&voice.packet);
+                raw += energy(&near);
+            }
+        }
+        eprintln!("noise suppression {:.1} dB", 10. * (raw / suppress).log10());
+        assert!(suppress < raw * 0.6);
+        for flags in [GAIN, ECHO | NOISE | GAIN, 0] {
+            for i in 0..8 {
+                let source = tone(i * BLOCK, 300.).map(|s| s * 0.1);
+                let packet = voice.process(&source, &[0.; BLOCK], 10, flags);
+                if i == 7 {
+                    assert!(packet.is_some());
+                    assert!(voice.packet.iter().all(|x| x.is_finite()));
+                    if flags == GAIN {
+                        let agc_db = 10. * (energy(&voice.packet) / energy(&source)).log10();
+                        eprintln!("AGC2 gain {:.1} dB", agc_db);
+                        assert!(agc_db > 1.);
+                    }
+                }
+            }
+        }
+    }
+}

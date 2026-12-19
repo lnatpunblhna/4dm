@@ -1,0 +1,68 @@
+[package]
+license = "MIT"
+repository = "https://github.com/lnatpunblhna/4dm"
+name = "echo-room"
+version = "0.7.0"
+edition = "2024"
+
+[workspace]
+members = ["server", "extensions"]
+resolver = "3"
+exclude = ["native-rtc","native-screen","native-audio"]
+
+[dependencies]
+echo-server = { path = "server" }
+echo-extensions = { path = "extensions" }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+base64 = "0.22"
+echo-audio = {path="native-audio"}
+echo-screen = {path="native-screen"}
+echo-rtc = {path="native-rtc"}
+gpui-kit = "1"
+cpal = "0.16"
+image = {version="0.25", default-features=false, features=["jpeg","png"]}
+uuid = {version="1", features=["v4"]}
+windows-sys = {version="0.61", features=["Win32_Graphics_Gdi","Win32_UI_WindowsAndMessaging"]}
+
+rust-embed = {version="8",features=["debug-embed"]}
+jiff = "0.2"
+
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.echo-room]
+opt-level = 1
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.opus1]
+opt-level = 3
+[profile.dev.package.echo-audio]
+opt-level = 3
+[profile.dev.package.echo-rtc]
+opt-level = 3
+[profile.dev.package.echo-screen]
+opt-level = 3
+[profile.dev.package.str0m]
+opt-level = 3
+[profile.dev.package.sonora]
+opt-level = 3
+[profile.dev.package.sonora-aec3]
+opt-level = 3
+[profile.dev.package.sonora-ns]
+opt-level = 3
+[profile.dev.package.sonora-agc2]
+opt-level = 3
+[profile.dev.package.sonora-common-audio]
+opt-level = 3
+[profile.dev.package.sonora-simd]
+opt-level = 3
+[profile.dev.package.sonora-fft]
+opt-level = 3
