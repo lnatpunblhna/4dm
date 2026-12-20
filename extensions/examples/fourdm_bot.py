@@ -1,4 +1,4 @@
-"""4dm v0.7 bot client. Python 3.10+. Use tls://host:port outside trusted networks."""
+"""4dm v0.8 bot client. Python 3.10+. Use tls://host:port outside trusted networks."""
 from __future__ import annotations
 
 import argparse

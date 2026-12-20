@@ -5,6 +5,7 @@ mod media;
 mod room;
 mod settings;
 mod ui;
+mod update;
 
 use gpui_kit::{
     component::{

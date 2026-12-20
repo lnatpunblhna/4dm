@@ -4,7 +4,7 @@
 
 ## 两种传输模式
 
-- H.264 使用随包的 FFmpeg 进程，目标为 720p30、1080p60 或 2160p30，视频码率分别为 3、7、14 Mbps。按 NVIDIA NVENC、Intel QSV、AMD AMF、CPU libx264 的顺序尝试编码。解码先尝试硬件加速，失败后使用 CPU。实际帧率受设备和网络影响。
+- H.264 使用随包的 FFmpeg 进程，支持 `Capture::with_bitrate(height, fps, tier)`，tier 为 0、1、2（省流、标准、高清）。每位观看者的目标码率单位为 Mbps。720p30 为 1.5/3/4.5，720p60 和 1080p30 为 2.5/4.5/6.5 与 2.5/4.5/7，1080p60 为 4/7/12，2160p30 为 8/14/20。`Capture::start` 选择标准档。按 NVIDIA NVENC、Intel QSV、AMD AMF、CPU libx264 的顺序尝试编码。解码先尝试硬件加速，失败后使用 CPU。实际帧率受设备和网络影响。
 - JPEG 兼容模式通过 Rust 调用 Win32 GDI，画面最大为 1280 × 720，最高约 10 fps。无需额外程序。若有接收方的 `h264_available()` 返回 `false`，通话层应调用 `Capture::fallback()`。编码器都不可用时也会切换到该模式。
 
 每次 `Capture::poll()` 最多返回一个 2 MiB 以内的 H.264 Annex B 访问单元或一张完整 JPEG 图片。通话层应保留包边界，按序传入 `Decoder::push`。H.264 每秒请求关键帧，接收方中途加入时需等待下一组解码参数。默认预览为 720p，可用 `Decoder::with_height` 指定 720、1080 或 2160。

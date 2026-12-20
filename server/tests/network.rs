@@ -868,3 +868,108 @@ fn avatars_and_presence_follow_membership_and_logout() {
     s.ok(&a, json!({"op":"set_avatar","pixels":null}));
     assert_eq!(s.ok(&b, get)["items"], json!([]));
 }
+
+#[test]
+fn scoped_permissions_persist_and_revoke_active_voice() {
+    use fourdm_server::social::permissions as p;
+    let db = Database::new();
+    let s = Running::start(&db.0);
+    let owner = s.register("组主");
+    let guest = s.register("协助者");
+    let victim = s.register("成员");
+    let group = s.ok(&owner, json!({"op":"create_server","name":"小队"}));
+    let server = &group["id"];
+    let other = s.ok(&owner, json!({"op":"create_server","name":"另一队"}));
+    for u in [&guest, &victim] {
+        s.ok(u, json!({"op":"join_server","invite":group["invite"]}));
+    }
+    let channels = s.ok(&owner, json!({"op":"channels","server":server}));
+    let ch = &channels["items"][0]["id"];
+    let vc = &channels["items"][1]["id"];
+    let join = json!({"op":"rtc_join","channel":vc,"session":"f".repeat(32)});
+    s.ok(&owner, join.clone());
+    s.ok(&guest, join.clone());
+    let message = s.ok(&owner, json!({"op":"send","channel":ch,"text":"公告"}));
+    let create = json!({"op":"save_group","id":0,"server":server,"name":"值班","permissions":p::PIN|p::SEND});
+    s.deny(&guest, create.clone());
+    let role = s.ok(&owner, create.clone());
+    s.deny(&owner, create);
+    let gid = &role["id"];
+    let assign = json!({"op":"assign_group","server":server,"id":gid,"user":guest["id"]});
+    s.deny(&guest, assign.clone());
+    s.deny(
+        &owner,
+        json!({"op":"assign_group","server":server,"id":gid,"user":owner["id"]}),
+    );
+    s.deny(
+        &owner,
+        json!({"op":"save_group","server":other["id"],"id":gid,"name":"盗用","permissions":p::ALL}),
+    );
+    s.deny(
+        &owner,
+        json!({"op":"save_group","server":server,"id":gid,"name":"非法","permissions":-1}),
+    );
+    s.ok(&owner, assign);
+    s.deny(&guest, join.clone());
+    assert_eq!(
+        s.ok(
+            &owner,
+            json!({"op":"rtc_poll","channel":vc,"session":"f".repeat(32)})
+        )["peers"],
+        json!([])
+    );
+    let pin = json!({"op":"set_pin","channel":ch,"id":message["id"],"active":true});
+    let send = json!({"op":"send","channel":ch,"text":"收到"});
+    let del = json!({"op":"delete_message","id":message["id"]});
+    s.ok(&guest, pin.clone());
+    s.ok(&guest, send.clone());
+    s.deny(&guest, del.clone());
+    s.deny(
+        &guest,
+        json!({"op":"send","channel":ch,"filename":"a","data":"YQ=="}),
+    );
+    s.deny(
+        &guest,
+        json!({"op":"set_reaction","channel":ch,"id":message["id"],"emoji":"👍","active":true}),
+    );
+    s.deny(
+        &guest,
+        json!({"op":"create_channel","server":server,"kind":"text","name":"跳过授权"}),
+    );
+    s.deny(
+        &guest,
+        json!({"op":"kick","server":server,"user":victim["id"]}),
+    );
+    s.deny(&guest, json!({"op":"rotate_invite","server":server}));
+    drop(s);
+    let s = Running::start(&db.0);
+    let entry = &s.ok(&guest, json!({"op":"servers"}))["items"][0];
+    assert!(entry["invite"].is_null());
+    assert_eq!(entry["permissions"], p::PIN | p::SEND);
+    assert_eq!(
+        s.ok(&owner, json!({"op":"members","server":server}))["groups"][0]["id"],
+        *gid
+    );
+    s.ok(&owner,json!({"op":"save_group","server":server,"id":gid,"name":"协管","permissions":p::MODERATE|p::KICK}));
+    s.deny(&guest, send.clone());
+    s.deny(&guest, pin);
+    s.ok(&guest, del);
+    s.ok(
+        &guest,
+        json!({"op":"kick","server":server,"user":victim["id"]}),
+    );
+    s.deny(
+        &guest,
+        json!({"op":"kick","server":server,"user":owner["id"]}),
+    );
+    s.ok(
+        &owner,
+        json!({"op":"delete_group","server":server,"id":gid}),
+    );
+    assert_eq!(
+        s.ok(&guest, json!({"op":"servers"}))["items"][0]["permissions"],
+        p::MEMBER
+    );
+    s.ok(&guest, send);
+    s.ok(&guest, join);
+}

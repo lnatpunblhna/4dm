@@ -1,4 +1,12 @@
-# 4dm 0.7.3 服务端与接口
+# 4dm 0.8.0 服务端与接口
+
+## 社区身份组权限
+
+`hello.role_groups` 为真时，`servers` 各项返回 `permissions`。未获查看权限时 `invite` 为 null。成员项包含可空的 `group` 和 `group_name`。所有者请求 `members` 还得到顶层 `groups` 数组，每项含 id、name 和 permissions。
+
+权限按位组合，发言及编辑 1，上传 2，添加回应 4，加入语音 8，获取邀请码 16，置顶 32，删除他人消息 64，管理频道 128，轮换邀请码 256，移出无自定义组的普通成员 512。上传依赖发言，轮换依赖获取邀请码。普通成员默认 31，管理员及所有者为 1023。仅所有者可以改身份组或提升管理员。管理员可移除包括自定义组在内的普通成员。撤销语音权限时清除该社区相应会话。群组不影响好友通话和私信。
+
+以下操作均需 owner 身份及 `server` 字段。使用 `save_group` 写入 `id`、`name` 和 `permissions`，创建时 id 为 0，返回保存后的 id。使用 `assign_group` 指定 `user` 与组 `id`，0 恢复默认。使用 `delete_group` 指定 `id`，原成员恢复普通成员权限。退出社区或被移出会清除组分配。隐藏邀请码无法撤销已知的旧码，如有需要请轮换。
 
 一个 4dmServer 进程可以托管多个社区。账号、好友、社区、频道、消息和附件存入 SQLite。WebRTC 的在线成员与待取信令保存在内存里，重启服务后需要重新加入通话。
 
@@ -103,10 +111,10 @@ print(rpc({"op": "hello"}))
 | create_server | name | id, invite，创建者为 owner |
 | join_server | invite | id，重复加入保持原身份 |
 | leave_server | server | 成功，owner 不可退出 |
-| rotate_invite | server | invite，旧码失效，需 admin 或 owner |
+| rotate_invite | server | invite，旧码失效，需轮换邀请码权限 |
 | channels | server | 频道列表，每项包含 id, name, kind, unread，正在通话的语音频道还会返回 participants 用户 ID 数组，需社区成员 |
-| create_channel | server, name, kind | id，kind 为 text 或 voice，需 admin 或 owner |
-| delete_channel | server, channel | 成功，删除频道及所属消息、附件和信令，需 admin 或 owner |
+| create_channel | server, name, kind | id，kind 为 text 或 voice，需管理频道权限 |
+| delete_channel | server, channel | 成功，删除频道及所属消息、附件和信令，需管理频道权限 |
 | members | server | 成员列表，每项包含 id, name, role，需社区成员 |
 | set_role | server, user, role | 成功，限 owner 将其他成员设为 admin 或 member |
 | kick | server, user | 成功，owner 可移除非 owner，admin 可移除 member |
@@ -125,7 +133,7 @@ print(rpc({"op": "hello"}))
 | messages | channel 或 user，可传 after、before、query、filter，或单独传 around | 消息列表 |
 | set_reaction | channel 或 user，id，emoji，active | 成功，添加或撤回本人的表情回应 |
 | set_bookmark | channel 或 user，id，active | 成功，收藏或取消收藏，仅当前账号可见 |
-| set_pin | channel，id，active | 成功，置顶或取消置顶，仅限所属社区的 owner 和 admin |
+| set_pin | channel，id，active | 成功，置顶或取消置顶，需置顶权限 |
 | edit_message | channel 或 user，id，text | 消息 id，仅作者可修改正文，附件保持不变 |
 | mark_read | channel 或 user，id | 成功，将该对话的已读位置向前推进至指定消息 |
 | download | file | filename, data |
@@ -140,7 +148,7 @@ print(rpc({"op": "hello"}))
 - 三个设置操作都要求 `id` 属于指定对话，`active` 必须为布尔值，重复提交相同状态不会反转结果。收藏、置顶和回应随消息删除而清除。服务器会重新检查社区成员资格或好友关系，收藏不提供额外访问权限。
 - `reply_to` 必须是同一对话内存在的消息 ID。回复的 `reply` 字段含 `id, name, text`，其中 `text` 为原文或文件名的前 160 个字符。原文删除后变为 `{"deleted":true}`。编辑正文会更新引用预览，并在原消息上增加 Unix 秒时间戳 `edited_at`。
 - `unread` 只统计已读位置之后由其他人发送的消息。社区计数为各频道之和。初次升级、加入社区和接受好友申请会将相应历史标为已读。`messages` 只读，客户端应在用户看到最新消息时调用 `mark_read`，传入实际显示的最后一条消息 ID。其他设备提交较早的位置不会造成回退。
-- 普通用户可删除本人发送的消息，owner 和 admin 可删除所属社区频道的其他消息。管理员无法查看或删除他人的私信。
+- 普通用户可删除本人发送的消息，有管理消息权限的成员可删除所属社区频道的其他消息。管理员无法查看或删除他人的私信。
 
 ## 语音与屏幕共享
 

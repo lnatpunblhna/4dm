@@ -19,6 +19,8 @@ const REFRESH: u32 = WM_APP + 7;
 const CONTROL: u32 = WM_APP + 8;
 const TOGGLE: i32 = 1;
 const MOVE: i32 = 2;
+const MUTE: i32 = 3;
+const DEAF: i32 = 4;
 const ROWS: usize = 4;
 const CLASS: *const u16 = w!("4dm.Overlay.0.7");
 const WIDTH: i32 = 350;
@@ -29,6 +31,8 @@ const MUTED: u32 = 0xa8b0be;
 struct Panel {
     title: String,
     lines: Vec<String>,
+    active: usize,
+    voice: bool,
 }
 
 fn single_line(s: &str) -> String {
@@ -42,6 +46,8 @@ impl Panel {
     fn new(title: &str, lines: &[String]) -> Self {
         let latest = &lines[lines.len().saturating_sub(ROWS)..];
         Self {
+            active: 0,
+            voice: false,
             title: single_line(title),
             lines: latest.iter().map(|s| single_line(s)).collect(),
         }
@@ -70,6 +76,8 @@ pub struct Overlay {
     hwnd: isize,
     hint: &'static str,
     latest: Arc<Mutex<Panel>>,
+    voice_keys: (bool, bool),
+    commands: mpsc::Receiver<i32>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -77,6 +85,7 @@ impl Overlay {
     pub fn start() -> Result<Self, String> {
         let latest = Arc::new(Mutex::new(Panel::default()));
         let shared = latest.clone();
+        let (tx, commands) = mpsc::sync_channel(4);
         let (ready, rx) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("4dm-overlay".into())
@@ -94,8 +103,12 @@ impl Overlay {
                     RegisterHotKey(hwnd, TOGGLE, modifiers, VK_O as u32) != 0,
                     RegisterHotKey(hwnd, MOVE, modifiers, VK_P as u32) != 0,
                 );
+                let voice_keys = (
+                    RegisterHotKey(hwnd, MUTE, modifiers, VK_M as u32) != 0,
+                    RegisterHotKey(hwnd, DEAF, modifiers, VK_D as u32) != 0,
+                );
                 HINT.set(hint);
-                if ready.send(Ok((hwnd as isize, hint))).is_err() {
+                if ready.send(Ok((hwnd as isize, hint, voice_keys))).is_err() {
                     DestroyWindow(hwnd);
                     return;
                 }
@@ -111,6 +124,11 @@ impl Overlay {
                                 place(hwnd, corner);
                             }
                             InvalidateRect(hwnd, null(), 0);
+                        }
+                        WM_HOTKEY if matches!(msg.wParam as i32, MUTE | DEAF) => {
+                            if PANEL.with_borrow(|p| p.voice) {
+                                let _ = tx.try_send(msg.wParam as i32);
+                            }
                         }
                         WM_HOTKEY | CONTROL if msg.wParam == TOGGLE as usize => {
                             if IsWindowVisible(hwnd) == 0 {
@@ -136,11 +154,13 @@ impl Overlay {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let (hwnd, hint) = rx.recv().map_err(|_| "浮窗启动失败")??;
+        let (hwnd, hint, voice_keys) = rx.recv().map_err(|_| "浮窗启动失败")??;
         Ok(Self {
             hwnd,
             hint,
             latest,
+            voice_keys,
+            commands,
             worker: Some(worker),
         })
     }
@@ -163,7 +183,31 @@ impl Overlay {
 
     /// Use chronological order. At most the latest four lines appear.
     pub fn update(&self, title: &str, lines: &[String]) {
-        let panel = Panel::new(title, lines);
+        self.show(Panel::new(title, lines));
+    }
+    pub fn voice_keys(&self) -> String {
+        let mic = if self.voice_keys.0 {
+            "M 关麦"
+        } else {
+            "M 被占用"
+        };
+        let deaf = if self.voice_keys.1 {
+            "D 切换接收"
+        } else {
+            "D 被占用"
+        };
+        format!("Ctrl+Alt+{mic}   /   {deaf}")
+    }
+    pub fn poll_voice_key(&self) -> Option<bool> {
+        self.commands.try_recv().ok().map(|k| k == MUTE)
+    }
+    pub fn voice(&self, title: &str, lines: &[String], active: usize) {
+        let mut panel = Panel::new(title, &lines[..lines.len().min(ROWS)]);
+        panel.voice = true;
+        panel.active = active.min(panel.lines.len());
+        self.show(panel);
+    }
+    fn show(&self, panel: Panel) {
         let mut current = self.latest.lock().unwrap();
         if *current != panel {
             *current = panel;
@@ -240,6 +284,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             WM_DESTROY => {
                 UnregisterHotKey(hwnd, TOGGLE);
                 UnregisterHotKey(hwnd, MOVE);
+                UnregisterHotKey(hwnd, MUTE);
+                UnregisterHotKey(hwnd, DEAF);
                 PostQuitMessage(0);
                 0
             }
@@ -353,14 +399,34 @@ unsafe fn paint(hwnd: HWND, panel: &Panel) {
             label("等待新消息…", 16, 50, 13, MUTED, false);
         }
         for (i, line) in panel.lines.iter().enumerate() {
-            let latest = i + 1 == panel.lines.len();
+            let latest = !panel.voice && i + 1 == panel.lines.len();
+            let active = i < panel.active;
+            if panel.voice {
+                let y = 62 + 26 * i as i32;
+                for (offset, h) in [6, 14, 9].into_iter().enumerate() {
+                    let bar = if active { h } else { 3 };
+                    fill(
+                        17 + offset as i32 * 4,
+                        y - bar / 2,
+                        2,
+                        bar,
+                        if active { MINT } else { MUTED },
+                    );
+                }
+            }
             label(
                 line,
-                16,
+                if panel.voice { 38 } else { 16 },
                 50 + 26 * i as i32,
                 14,
-                if latest { 0xffffff } else { 0xc0c8d0 },
-                latest,
+                if active {
+                    MINT
+                } else if latest {
+                    0xffffff
+                } else {
+                    0xc0c8d0
+                },
+                active || latest,
             );
         }
         label(HINT.get(), 16, height - 29, 12, MUTED, false);
@@ -394,6 +460,17 @@ mod tests {
             let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
             let required = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
             assert_eq!(style & required, required);
+            overlay.voice(
+                "大厅 · 3 人",
+                &["小夏  正在说话".into(), "我  已静音".into()],
+                1,
+            );
+            wait();
+            PostMessageW(hwnd, WM_HOTKEY, MUTE as usize, 0);
+            PostMessageW(hwnd, WM_HOTKEY, DEAF as usize, 0);
+            wait();
+            assert_eq!(overlay.poll_voice_key(), Some(true));
+            assert_eq!(overlay.poll_voice_key(), Some(false));
             let mut before = RECT::default();
             GetWindowRect(hwnd, &mut before);
             PostMessageW(hwnd, WM_HOTKEY, MOVE as usize, 0);

@@ -2,7 +2,7 @@
 license = "MIT"
 repository = "https://github.com/lnatpunblhna/4dm"
 name = "fourdm"
-version = "0.7.3"
+version = "0.8.0"
 edition = "2024"
 
 [[bin]]
@@ -15,6 +15,10 @@ resolver = "3"
 exclude = ["native-rtc","native-screen","native-audio"]
 
 [dependencies]
+reqwest = {version="0.12",default-features=false,features=["blocking","rustls-tls-webpki-roots"]}
+sha2 = "0.10"
+semver = "1"
+tempfile = "3"
 rustls = { version = "0.23", default-features = false, features = ["ring","std"] }
 webpki-roots = "1"
 fourdm-server = { path = "server" }
@@ -75,4 +79,12 @@ opt-level = 3
 
 [dev-dependencies]
 rcgen = "0.14"
-tempfile = "3"
+
+[profile.dev.package.rustfft]
+opt-level = 3
+[profile.dev.package.realfft]
+opt-level = 3
+[profile.dev.package.easyfft]
+opt-level = 3
+[profile.dev.package.nnnoiseless]
+opt-level = 3

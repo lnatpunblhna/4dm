@@ -1,8 +1,10 @@
 use super::*;
-const PRESETS: [(&str, u32, u32); 3] = [
+const PRESETS: [(&str, u32, u32); 5] = [
     ("720p · 30", 720, 30),
     ("1080p · 60", 1080, 60),
     ("4K · 30", 2160, 30),
+    ("1080p · 30", 1080, 30),
+    ("720p · 60", 720, 60),
 ];
 
 impl Desk {
@@ -38,6 +40,7 @@ impl Desk {
                 Ok(c) => {
                     self.audio.peers.clear();
                     self.call = Some(c);
+                    self.update_overlay();
                     self.show_chat = w.viewport_size().width > px(1180.);
                 }
                 Err(e) => self.notify(e),
@@ -52,6 +55,7 @@ impl Desk {
     }
     fn hangup(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.call = None;
+        self.update_overlay();
         self.modal = None;
         if let Some(old) = self.frame.take() {
             let _ = w.drop_image(old);
@@ -105,17 +109,41 @@ impl Desk {
             })
     }
     pub(super) fn share_options(&self, cx: &mut Context<Self>) -> Div {
-        let mut quality = row().gap(px(8.));
-        for (i, (label, _, _)) in PRESETS.iter().enumerate() {
+        let changing = self.call.as_ref().is_some_and(|c| c.live.sharing);
+        let mut quality = row().flex_wrap().gap(px(8.));
+        for i in [0, 4, 3, 1, 2] {
+            let label = PRESETS[i].0;
             let chosen = self.audio.prefs.quality == i;
             quality = quality.child(
                 button(("preset", i))
-                    .flex_1()
+                    .w(px(122.))
                     .h(px(44.))
                     .bg(rgb(if chosen { 0x204236 } else { BUTTON }))
-                    .child(bold(*label, 13., if chosen { MINT } else { LIGHT }))
+                    .child(bold(label, 13., if chosen { MINT } else { LIGHT }))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.audio.prefs.quality = i;
+                        s.persist_audio();
+                        cx.notify();
+                    })),
+            );
+        }
+        let (_, h, f) = PRESETS[self.audio.prefs.quality];
+        let mut rates = row().gap(px(8.));
+        for (i, label) in ["省流", "标准", "高清"].into_iter().enumerate() {
+            let selected = self.audio.prefs.bitrate == i;
+            let rate = fourdm_screen::target_kbps(h, f, i).unwrap() as f32 / 1000.;
+            rates = rates.child(
+                button(("bitrate", i))
+                    .flex_1()
+                    .h(px(37.))
+                    .bg(rgb(if selected { 0x204236 } else { BUTTON }))
+                    .child(text(
+                        format!("{label} {rate} Mbps"),
+                        13.,
+                        if selected { MINT } else { LIGHT },
+                    ))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.audio.prefs.bitrate = i;
                         s.persist_audio();
                         cx.notify();
                     })),
@@ -125,6 +153,8 @@ impl Desk {
         col()
             .gap(px(15.))
             .child(quality)
+            .child(text("H.264 目标码率  ·  每位观看者", 13., LIGHT))
+            .child(rates)
             .child(text(
                 if self.call.as_ref().is_some_and(|c| c.live.supports_h264()) {
                     "优先使用显卡编码。实际帧率取决于设备和网络。"
@@ -134,44 +164,58 @@ impl Desk {
                 13.,
                 SOFT,
             ))
+            .when(!changing, |r| {
+                r.child(
+                    button("sysaudio")
+                        .h(px(38.))
+                        .justify_start()
+                        .child(icon(
+                            if sys { "check" } else { "volume-2" },
+                            17.,
+                            if sys { MINT } else { SOFT },
+                        ))
+                        .child(text(
+                            if sys {
+                                "共享全部系统声音 · 已开启"
+                            } else {
+                                "共享全部系统声音 · 已关闭"
+                            },
+                            14.,
+                            WHITE,
+                        ))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.system_audio = !s.system_audio;
+                            cx.notify();
+                        })),
+                )
+                .child(text(
+                    "系统声音包含通知和通话中对方的声音，可能产生回音。",
+                    13.,
+                    if sys { RED } else { SOFT },
+                ))
+            })
             .child(
-                button("sysaudio")
-                    .h(px(38.))
-                    .justify_start()
-                    .child(icon(
-                        if sys { "check" } else { "volume-2" },
-                        17.,
-                        if sys { MINT } else { SOFT },
-                    ))
-                    .child(text(
-                        if sys {
-                            "共享全部系统声音 · 已开启"
-                        } else {
-                            "共享全部系统声音 · 已关闭"
-                        },
-                        14.,
-                        WHITE,
-                    ))
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.system_audio = !s.system_audio;
-                        cx.notify();
-                    })),
-            )
-            .child(text(
-                "系统声音包含通知和通话中对方的声音，可能产生回音。",
-                13.,
-                if sys { RED } else { SOFT },
-            ))
-            .child(
-                solid("share-now", "开始共享主屏幕", "screen-share").on_click(cx.listener(
-                    |s, _, _, cx| {
-                        let (_, height, fps) = PRESETS[s.audio.prefs.quality];
-                        s.command(Command::Share(height, fps, s.system_audio));
-                        s.modal = None;
-                        s.system_audio = false;
-                        cx.notify();
+                solid(
+                    "share-now",
+                    if changing {
+                        "应用画质"
+                    } else {
+                        "开始共享主屏幕"
                     },
-                )),
+                    "screen-share",
+                )
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    let (_, height, fps) = PRESETS[s.audio.prefs.quality];
+                    s.command(Command::Share(
+                        height,
+                        fps,
+                        s.audio.prefs.bitrate,
+                        (!changing).then_some(s.system_audio),
+                    ));
+                    s.modal = None;
+                    s.system_audio = false;
+                    cx.notify();
+                })),
             )
     }
     fn tiles(&self, c: &Call, small: bool, width: f32, cx: &mut Context<Self>) -> Div {
@@ -387,7 +431,7 @@ impl Desk {
                         12.,
                         MINT,
                     ))
-                    .when(c.server != 0, |r| {
+                    .when(c.server != 0 && self.data.can(perm::INVITE), |r| {
                         r.child(
                             tool("call-invite", "user-plus", "邀请成员")
                                 .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Invite, w, cx))),
@@ -434,7 +478,7 @@ impl Desk {
                 );
             } else {
                 stage = stage.child(self.tiles(c, false, width, cx));
-                if n == 1 && c.server != 0 {
+                if n == 1 && c.server != 0 && self.data.can(perm::INVITE) {
                     stage = stage.child(
                         row()
                             .justify_center()
@@ -523,6 +567,12 @@ impl Desk {
                         }
                     })),
                 )
+                .when(share, |r| {
+                    r.child(
+                        tool("live-quality", "screen-share", "调整共享画质")
+                            .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Sharing, w, cx))),
+                    )
+                })
                 .child(
                     tool("sound-settings", "settings", "音频设置")
                         .size(px(45.))

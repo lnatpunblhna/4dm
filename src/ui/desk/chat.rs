@@ -339,7 +339,7 @@ impl Desk {
         if self.collections {
             menu = menu.child(self.quick_actions(m, cx));
         }
-        if self.history.enabled {
+        if self.history.enabled && self.data.can(perm::SEND) {
             menu = menu.child(
                 chip("reply-now", "reply", "引用回复")
                     .on_click(cx.listener(move |s, _, w, cx| s.reply_to(mid, w, cx))),
@@ -374,7 +374,7 @@ impl Desk {
                 cx.notify();
             })),
         );
-        if own || self.data.manager() {
+        if own || self.data.can(perm::MODERATE) {
             menu = menu.child(
                 chip("delete-now", "trash", "删除消息")
                     .bg(rgb(0x482a33))

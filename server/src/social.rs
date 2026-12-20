@@ -26,6 +26,10 @@ impl From<rusqlite::Error> for Error {
     }
 }
 use Error::Client;
+mod groups;
+pub use groups::permissions;
+use groups::{allow, channel_rights, rights};
+use permissions as perm;
 
 fn id(q: &Value, k: &str) -> Result<Id> {
     q[k].as_i64().filter(|v| *v > 0).ok_or(Client("无效的编号"))
@@ -113,7 +117,7 @@ impl Social {
         if op == "hello" {
             return Ok(
                 json!({"version":env!("CARGO_PKG_VERSION"),"registration":self.registration,"message_tools":true,
-                "message_collections":true,"reactions":REACTIONS,"direct_calls":true,"profiles":true}),
+                "message_collections":true,"reactions":REACTIONS,"direct_calls":true,"profiles":true,"role_groups":true}),
             );
         }
         if op == "register" && !self.registration {
@@ -242,7 +246,16 @@ impl Social {
                 }
             }
         }
+        let revoked = if matches!(op, "save_group" | "assign_group") {
+            groups::blocked_voice(&tx, id(q, "server")?)?
+        } else {
+            Vec::new()
+        };
         tx.commit()?;
+        for uid in revoked {
+            self.calls
+                .revoke("kick", &json!({"server":q["server"],"user":uid}), me, &key);
+        }
         if matches!(
             op,
             "kick" | "leave_server" | "delete_channel" | "logout" | "remove_friend"
@@ -325,20 +338,10 @@ fn role(db: &Connection, server: Id, user: Id) -> Result<String> {
     .optional()?
     .ok_or(Client("不是此社区的成员"))
 }
-fn channel_role(db: &Connection, channel: Id, me: Id) -> Result<String> {
-    db.query_row("SELECT m.role FROM channels c JOIN memberships m ON m.server=c.server WHERE c.id=? AND m.user=?",[channel,me],|r|r.get(0)).optional()?.ok_or(Client("频道不存在或无权访问"))
-}
-fn manager(role: &str) -> Result<()> {
-    if matches!(role, "admin" | "owner") {
-        Ok(())
-    } else {
-        Err(Client("仅社区所有者和管理员可操作"))
-    }
-}
 fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
     match op {
         "servers" => {
-            return list(
+            let mut result = list(
                 db,
                 "SELECT s.id,s.name,m.role,s.invite,
                  (SELECT coalesce(sum(
@@ -353,7 +356,15 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
                         json!({"id":r.get::<_,Id>(0)?,"name":r.get::<_,String>(1)?,"role":r.get::<_,String>(2)?,"invite":r.get::<_,String>(3)?,"unread":r.get::<_,Id>(4)?}),
                     )
                 },
-            );
+            )?;
+            for item in result["items"].as_array_mut().into_iter().flatten() {
+                let mask = rights(db, id(item, "id")?, me)?;
+                item["permissions"] = json!(mask);
+                if mask & perm::INVITE == 0 {
+                    item["invite"] = Value::Null;
+                }
+            }
+            return Ok(result);
         }
         "create_server" => {
             let name = label(q, "name", 48)?;
@@ -392,6 +403,7 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
         "voice_auth" => {
             let channel = id(q, "channel")?;
             let (name,server):(String,i64)=db.query_row("SELECT u.name,c.server FROM channels c JOIN memberships m ON m.server=c.server JOIN users u ON u.id=m.user WHERE c.id=? AND m.user=? AND c.kind='voice'",[channel,me],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(Client("不是语音频道或无权加入"))?;
+            allow(rights(db, server, me)?, perm::VOICE)?;
             return Ok(json!({"id":me,"name":name,"channel":channel,"server":server}));
         }
         _ => (),
@@ -413,16 +425,28 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
                 )
             },
         ),
-        "members" => list(
-            db,
-            "SELECT u.id,u.name,m.role FROM memberships m JOIN users u ON u.id=m.user WHERE m.server=? ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,u.name",
-            [server],
-            |r| {
-                Ok(
-                    json!({"id":r.get::<_,Id>(0)?,"name":r.get::<_,String>(1)?,"role":r.get::<_,String>(2)?}),
-                )
-            },
-        ),
+        "members" => {
+            let mut result = list(
+                db,
+                "SELECT u.id,u.name,m.role,g.id,g.name FROM memberships m JOIN users u ON u.id=m.user LEFT JOIN assigned_groups a ON a.server=m.server AND a.user=m.user LEFT JOIN role_groups g ON g.server=m.server AND g.id=a.group_id WHERE m.server=? ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,u.name",
+                [server],
+                |r| {
+                    Ok(
+                        json!({"id":r.get::<_,Id>(0)?,"name":r.get::<_,String>(1)?,"role":r.get::<_,String>(2)?,"group":r.get::<_,Option<Id>>(3)?,"group_name":r.get::<_,Option<String>>(4)?}),
+                    )
+                },
+            )?;
+            if mine == "owner" {
+                result["groups"] = groups::list_groups(db, server)?;
+            }
+            Ok(result)
+        }
+        "save_group" | "assign_group" | "delete_group" => {
+            if mine != "owner" {
+                return Err(Client("只有所有者可以管理身份组"));
+            }
+            groups::modify(db, server, op, q)
+        }
         "set_role" => {
             if mine != "owner" {
                 return Err(Client("仅社区所有者可以更改权限"));
@@ -433,6 +457,10 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
                 return Err(Client("无效的身份组变更"));
             }
             db.execute(
+                "DELETE FROM assigned_groups WHERE server=? AND user=?",
+                [server, target],
+            )?;
+            db.execute(
                 "UPDATE memberships SET role=? WHERE server=? AND user=?",
                 params![next, server, target],
             )?;
@@ -442,7 +470,13 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
             let target = if op == "kick" { id(q, "user")? } else { me };
             let other = role(db, server, target)?;
             if other == "owner"
-                || (op == "kick" && !(mine == "owner" || mine == "admin" && other == "member"))
+                || (op == "kick"
+                    && (me == target
+                        || !(mine == "owner"
+                            || (other == "member"
+                                && (mine == "admin"
+                                    || (rights(db, server, me)? & perm::KICK != 0
+                                        && !groups::assigned(db, server, target)?))))))
             {
                 return Err(Client("无法移除此成员"));
             }
@@ -453,7 +487,7 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
             Ok(json!({"ok":true}))
         }
         "create_channel" => {
-            manager(&mine)?;
+            allow(rights(db, server, me)?, perm::CHANNELS)?;
             let name = label(q, "name", 48)?;
             let kind = field(q, "kind")?;
             if !matches!(kind, "text" | "voice") {
@@ -469,7 +503,7 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
             Ok(json!({"id":db.last_insert_rowid()}))
         }
         "delete_channel" => {
-            manager(&mine)?;
+            allow(rights(db, server, me)?, perm::CHANNELS)?;
             if db.execute(
                 "DELETE FROM channels WHERE server=? AND id=?",
                 [server, id(q, "channel")?],
@@ -480,7 +514,7 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
             Ok(json!({"ok":true}))
         }
         "rotate_invite" => {
-            manager(&mine)?;
+            allow(rights(db, server, me)?, perm::ROTATE)?;
             let code = invite();
             db.execute(
                 "UPDATE servers SET invite=? WHERE id=?",
@@ -567,9 +601,9 @@ fn message_by_id(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> 
         .optional()?
         .ok_or(Client("消息不存在"))?;
     if let Some(ch) = channel {
-        let role = channel_role(db, ch, me)?;
+        let mask = channel_rights(db, ch, me)?;
         if !download && sender != me {
-            manager(&role)?;
+            allow(mask, perm::MODERATE)?;
         }
     } else if let Some(recipient) = recipient {
         if me != sender && (me != recipient || !download) {
@@ -612,9 +646,17 @@ fn messages(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
     // All read, edit and reply requests use the same authorized conversation.
     let (channel, user) = match (q["channel"].as_i64(), q["user"].as_i64()) {
         (Some(c), None) => {
-            let role = channel_role(db, c, me)?;
-            if op == "set_pin" {
-                manager(&role)?;
+            let mask = channel_rights(db, c, me)?;
+            match op {
+                "set_pin" => allow(mask, perm::PIN)?,
+                "send" | "edit_message" => {
+                    allow(mask, perm::SEND)?;
+                    if op == "send" && (!q["filename"].is_null() || !q["data"].is_null()) {
+                        allow(mask, perm::UPLOAD)?;
+                    }
+                }
+                "set_reaction" if q["active"] == true => allow(mask, perm::REACT)?,
+                _ => (),
             }
             (Some(c), None)
         }

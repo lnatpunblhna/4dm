@@ -108,3 +108,21 @@ CREATE TABLE IF NOT EXISTS avatars (
     revision TEXT NOT NULL,
     pixels BLOB NOT NULL CHECK(length(pixels)=36864)
 );
+
+CREATE TABLE IF NOT EXISTS role_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    server INTEGER NOT NULL REFERENCES servers ON DELETE CASCADE,
+    name TEXT NOT NULL COLLATE NOCASE,
+    permissions INTEGER NOT NULL CHECK(permissions BETWEEN 0 AND 1023),
+    UNIQUE(server,name),
+    UNIQUE(server,id)
+);
+CREATE TABLE IF NOT EXISTS assigned_groups (
+    server INTEGER NOT NULL,
+    user INTEGER NOT NULL,
+    group_id INTEGER NOT NULL,
+    PRIMARY KEY(server,user),
+    FOREIGN KEY(server,user) REFERENCES memberships(server,user) ON DELETE CASCADE,
+    FOREIGN KEY(server,group_id) REFERENCES role_groups(server,id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS group_members ON assigned_groups(server,group_id);

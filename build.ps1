@@ -2,6 +2,7 @@
 param(
     [string] $ServerAddress = $env:FOURDM_SERVER_ADDR,
     [switch] $Release,
+    [switch] $Installer,
     [string] $OutputDirectory = "dist"
 )
 $ErrorActionPreference = "Stop"
@@ -26,7 +27,7 @@ try {
     # Only ship the named files. An existing server may keep its database here.
     $assets = @(
         "README.md", "LICENSE", "LICENSE-LUCIDE", "native-audio/LICENSE-AUDIO",
-        "docs/images/native-call.png", "docs/images/audio.png", "docs/images/chat.png", "docs/images/direct-call.png",
+        "docs/images/native-call.png", "docs/images/audio.png", "docs/images/chat.png", "docs/images/direct-call.png", "docs/images/groups.png", "docs/images/quality.png",
         "server/docs/backend.md", "native-rtc/README.md", "native-screen/README.md",
         "native-audio/README.md", "extensions/README.md",
         "extensions/examples/team.json", "extensions/examples/fourdm_bot.py"
@@ -51,6 +52,12 @@ try {
         $zip.Dispose()
     }
     Move-Item -LiteralPath $temp -Destination $archive -Force
+    if ($Installer) {
+        $compiler = (Get-Command makensis.exe -ErrorAction Stop).Source
+        $version = ((Get-Content Cargo.toml | Select-String '^version = "([0-9.]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value)
+        & $compiler /V2 /INPUTCHARSET UTF8 "/DSOURCE=$destination" "/DVERSION=$version" "$PSScriptRoot/installer/windows.nsi"
+        if ($LASTEXITCODE -ne 0) { throw "NSIS packaging failed." }
+    }
     Write-Host "Built 4dm and 4dmServer in $OutputDirectory"
 } finally {
     $env:FOURDM_SERVER_ADDR = $previous

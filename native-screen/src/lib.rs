@@ -46,18 +46,20 @@ enum Source {
 struct Preset {
     height: u32,
     fps: u32,
+    kbps: u32,
     source: Source,
 }
 
 impl Preset {
     fn configure(self, cmd: &mut Command, codec: &str) -> Result<(), String> {
         let (height, fps) = (self.height, self.fps);
-        let (width, bitrate) = match (height, fps) {
-            (720, 30) => (1280, 3000),
-            (1080, 60) => (1920, 7000),
-            (2160, 30) => (3840, 14000),
-            _ => return Err("请选择 720p30、1080p60 或 2160p30".into()),
+        let width = match height {
+            720 => 1280,
+            1080 => 1920,
+            2160 => 3840,
+            _ => return Err("不支持的分辨率".into()),
         };
+        let bitrate = self.kbps;
         let rate = fps.to_string();
         match self.source {
             Source::Main => {
@@ -257,15 +259,29 @@ pub struct Capture {
     stop: Arc<AtomicBool>,
     last: Instant,
 }
+/// H.264 target in kbit/s per viewer. The compatibility encoder ignores it.
+pub fn target_kbps(height: u32, fps: u32, tier: usize) -> Option<u32> {
+    let rates = match (height, fps) {
+        (720, 30) => [1500, 3000, 4500],
+        (720, 60) => [2500, 4500, 6500],
+        (1080, 30) => [2500, 4500, 7000],
+        (1080, 60) => [4000, 7000, 12000],
+        (2160, 30) => [8000, 14000, 20000],
+        _ => return None,
+    };
+    rates.get(tier).copied()
+}
 impl Capture {
     pub fn start(height: u32, fps: u32) -> Result<Self, String> {
-        if !matches!((height, fps), (720, 30) | (1080, 60) | (2160, 30)) {
-            return Err("不支持的共享画质".into());
-        }
+        Self::with_bitrate(height, fps, 1)
+    }
+    pub fn with_bitrate(height: u32, fps: u32, tier: usize) -> Result<Self, String> {
+        let kbps = target_kbps(height, fps, tier).ok_or("不支持的共享画质")?;
         Self::open(
             Preset {
                 height,
                 fps,
+                kbps,
                 source: Source::Main,
             },
             0,
@@ -276,6 +292,7 @@ impl Capture {
             Preset {
                 height: 720,
                 fps: 10,
+                kbps: 0,
                 source: Source::Main,
             },
             ENCODERS.len(),
@@ -614,6 +631,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn target_rate_is_applied_to_the_encoder() {
+        for (h, f, t, b) in [
+            (1080, 60, 0, 4000),
+            (1080, 60, 1, 7000),
+            (1080, 60, 2, 12000),
+            (1080, 30, 1, 4500),
+            (720, 60, 1, 4500),
+        ] {
+            let mut cmd = Command::new("ffmpeg");
+            Preset {
+                height: h,
+                fps: f,
+                kbps: target_kbps(h, f, t).unwrap(),
+                source: Source::Pattern,
+            }
+            .configure(&mut cmd, "libx264")
+            .unwrap();
+            let args: Vec<_> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().to_string())
+                .collect();
+            for flag in ["-b:v", "-maxrate"] {
+                assert_eq!(
+                    args[args.iter().position(|a| a == flag).unwrap() + 1],
+                    format!("{b}k")
+                );
+            }
+        }
+        assert!(target_kbps(2160, 60, 1).is_none());
+        assert!(target_kbps(1080, 60, 3).is_none());
+    }
     // Only lavfi testsrc2, including when a codec fails. GDI never runs here.
     #[test]
     #[ignore = "uses local FFmpeg and optional GPU on synthetic input"]
@@ -630,6 +679,7 @@ mod tests {
                 Preset {
                     height,
                     fps,
+                    kbps: target_kbps(height, fps, 1).unwrap(),
                     source: Source::Pattern,
                 },
                 index,

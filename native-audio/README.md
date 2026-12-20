@@ -5,6 +5,7 @@ Windows 客户端通过 CPAL 使用 WASAPI。Opus 编解码器 `opus1` 和音频
 ## 通话集成
 
 - `Audio::configured(input, output)` 接收两个可选设备名称，启动时只尝试打开播放设备。`mic(true)` 才开始采集，`mic(false)` 释放麦克风并丢弃待发送的语音。`deafen(true)` 只停播远端声音，麦克风和系统声音共享独立控制。
+- 社区客户端调用 `processing(noise, aec, agc, ai)`。AI 模式在 Sonora AEC3 之后按 48 kHz 单声道每 480 个样本执行 nnnoiseless 的 RNNoise 网络，替代标准频谱降噪。仅处理麦克风，切换模式或关闭降噪会清除模型状态。
 - `options(noise, aec, agc)` 分别控制降噪、回声消除和自动数字增益。三项默认开启。回声消除使用本地通话混音作为参考，自动增益不会改变系统录音音量。
 - `poll()` 返回单声道、48 kHz、20 ms 的原始 Opus 包，语音目标码率为 40 kbps。`receive` 按音轨 ID 独立解码及混音。离开通话时用 `remove` 清除对应的每条音轨。
 - `system_audio(true)` 开启默认播放设备的回环采集。`poll_system()` 返回目标码率为 80 kbps 的独立单声道 Opus 包。**系统声音包含来电、通知及通话对方的声音。** 每次共享前需征得同意，并在停止共享、共享失败或被中断时调用 `system_audio(false)`。应用用正 ID 标识语音，负 ID 标识同一成员的系统声音。

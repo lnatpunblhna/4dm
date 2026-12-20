@@ -21,6 +21,7 @@ const RATE: u32 = 48_000;
 const BLOCK: usize = 480;
 const SAMPLES: usize = BLOCK * 2;
 const MAX_PACKET: usize = 1275;
+const NEURAL: u8 = 8;
 const NOISE: u8 = 1;
 const ECHO: u8 = 2;
 const GAIN: u8 = 4;
@@ -244,6 +245,7 @@ fn active(pcm: &[f32]) -> bool {
 struct Voice {
     encoder: OpusEncoder,
     apm: AudioProcessing,
+    neural: Option<Box<nnnoiseless::DenoiseState<'static>>>,
     flags: u8,
     packet: [f32; SAMPLES],
     half: usize,
@@ -264,6 +266,7 @@ impl Voice {
         Ok(Self {
             encoder,
             apm,
+            neural: (flags & NEURAL != 0).then(nnnoiseless::DenoiseState::new),
             flags,
             packet: [0.; SAMPLES],
             half: 0,
@@ -279,6 +282,9 @@ impl Voice {
     ) -> Option<(Vec<u8>, bool)> {
         if self.flags != flags {
             self.apm.apply_config(config(flags));
+            if (self.flags ^ flags) & NEURAL != 0 {
+                self.neural = (flags & NEURAL != 0).then(nnnoiseless::DenoiseState::new);
+            }
             self.flags = flags;
         }
         let output = &mut self.packet[self.half..self.half + BLOCK];
@@ -290,6 +296,18 @@ impl Voice {
             let _ = self.apm.set_stream_delay_ms(delay.clamp(0, 500));
         }
         self.apm.process_capture_f32(&[mic], &mut [output]).ok()?;
+        // RNNoise uses 10 ms of signed 16-bit amplitude in f32. Keep the
+        // render/capture alignment of AEC3 intact by denoising afterwards.
+        if let Some(model) = &mut self.neural {
+            let mut input = [0.; BLOCK];
+            for (v, x) in input.iter_mut().zip(output.iter()) {
+                *v = x.clamp(-1., 1.) * 32768.;
+            }
+            model.process_frame(output, &input);
+            for x in output {
+                *x /= 32768.;
+            }
+        }
         self.half += BLOCK;
         if self.half < SAMPLES {
             return None;
@@ -869,8 +887,13 @@ impl Audio {
     }
 
     pub fn options(&mut self, noise: bool, aec: bool, agc: bool) {
+        self.processing(noise, aec, agc, false);
+    }
+
+    pub fn processing(&mut self, noise: bool, aec: bool, agc: bool, ai: bool) {
+        let ns = if ai { NEURAL } else { NOISE };
         self.flags.store(
-            (noise as u8) * NOISE | (aec as u8) * ECHO | (agc as u8) * GAIN,
+            ((noise as u8) * ns) | ((aec as u8) * ECHO) | ((agc as u8) * GAIN),
             Ordering::Relaxed,
         );
     }
@@ -1173,6 +1196,32 @@ mod tests {
         mix.tracks.remove(&7);
         assert_eq!(mix.next(), 0.5);
     }
+    #[test]
+    fn neural_denoiser_suppresses_stationary_noise_and_resets() {
+        let mut voice = Voice::new(0, Arc::new(AtomicU8::new(100))).unwrap();
+        let mut seed = 41;
+        let mut raw = 0.;
+        let mut filtered = 0.;
+        for i in 0..160 {
+            let near = noise(&mut seed, 0.03);
+            if voice
+                .process(&near, &[0.; BLOCK], 10, NEURAL | ECHO)
+                .is_some()
+                && i > 80
+            {
+                filtered += energy(&voice.packet);
+                raw += energy(&near);
+            }
+        }
+        assert!(filtered < raw * 0.4 && filtered > 0.);
+        assert!(voice.neural.is_some());
+        for _ in 0..2 {
+            voice.process(&[0.25; BLOCK], &[0.; BLOCK], 0, 0);
+        }
+        assert!(voice.neural.is_none());
+        assert!(voice.packet.iter().all(|x| (*x - 0.25).abs() < 0.001));
+    }
+
     #[test]
     fn real_audio_processing_reduces_correlated_echo_and_background_noise() {
         let mut voice = Voice::new(ECHO, Arc::new(AtomicU8::new(100))).unwrap();

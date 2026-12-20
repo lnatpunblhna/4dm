@@ -269,31 +269,60 @@ impl Desk {
                     })),
             );
         }
-        controls.child(switches).child(
-            row()
-                .mt(px(10.))
-                .border_t_1()
-                .border_color(rgb(EDGE))
-                .pt(px(15.))
-                .child(text("设置自动保存  ·  Opus 48 kHz", 13., SOFT))
-                .child(fill())
-                .child(
-                    chip("default-audio", "refresh-cw", "恢复默认").on_click(cx.listener(
-                        |s, _, w, cx| {
-                            let quality = s.audio.prefs.quality;
-                            s.audio.prefs = settings::Sound {
-                                quality,
-                                ..Default::default()
-                            };
-                            for slider in &s.audio.sliders[..3] {
-                                slider.update(cx, |v, cx| v.set_value(100., w, cx));
-                            }
-                            s.apply_audio();
-                            s.persist_audio();
-                            cx.notify();
+        let ai = self.audio.prefs.ai;
+        controls
+            .child(switches)
+            .child(
+                button("denoiser")
+                    .h(px(34.))
+                    .bg(rgb(BUTTON))
+                    .child(text(
+                        if ai {
+                            "降噪模式   ·   本地 AI  /  RNNoise"
+                        } else {
+                            "降噪模式   ·   标准  /  低占用"
                         },
-                    )),
-                ),
-        )
+                        13.,
+                        if self.audio.prefs.effects[0] {
+                            MINT
+                        } else {
+                            SOFT
+                        },
+                    ))
+                    .child(icon("refresh-cw", 14., LIGHT))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.audio.prefs.ai = !ai;
+                        s.apply_audio();
+                        s.persist_audio();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                row()
+                    .mt(px(10.))
+                    .border_t_1()
+                    .border_color(rgb(EDGE))
+                    .pt(px(15.))
+                    .child(text("设置自动保存  ·  Opus 48 kHz", 13., SOFT))
+                    .child(fill())
+                    .child(
+                        chip("default-audio", "refresh-cw", "恢复默认").on_click(cx.listener(
+                            |s, _, w, cx| {
+                                let quality = s.audio.prefs.quality;
+                                s.audio.prefs = settings::Sound {
+                                    quality,
+                                    bitrate: s.audio.prefs.bitrate,
+                                    ..Default::default()
+                                };
+                                for slider in &s.audio.sliders[..3] {
+                                    slider.update(cx, |v, cx| v.set_value(100., w, cx));
+                                }
+                                s.apply_audio();
+                                s.persist_audio();
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
     }
 }

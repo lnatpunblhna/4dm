@@ -53,7 +53,7 @@ impl Live {
 pub enum Command {
     Mic(bool),
     Deaf(bool),
-    Share(u32, u32, bool),
+    Share(u32, u32, usize, Option<bool>),
     Stop,
     Configure(Sound),
     PeerVolume(Id, u16),
@@ -332,7 +332,7 @@ fn apply_levels(audio: &mut Audio, sound: &Sound) {
     let [mic, output, system] = sound.volumes;
     audio.volumes(mic, output, system);
     let [ns, aec, agc] = sound.effects;
-    audio.options(ns, aec, agc);
+    audio.processing(ns, aec, agc, sound.ai);
 }
 impl Job {
     fn note(&self, n: impl Into<String>) {
@@ -466,20 +466,26 @@ impl Job {
                             a.peer_volume(id, level);
                         }
                     }
-                    Command::Share(h, fps, system) => {
-                        if current.source.is_some() {
+                    Command::Share(h, fps, tier, system) => {
+                        // A quality change cannot start a new capture or change loopback.
+                        if system.is_none() && capture.is_none() {
+                            continue;
+                        }
+                        if system.is_some() && (capture.is_some() || current.source.is_some()) {
                             self.note("已有成员在共享屏幕");
                             continue;
                         }
                         match if current.supports_h264() {
-                            Capture::start(h, fps)
+                            Capture::with_bitrate(h, fps, tier)
                         } else {
                             Capture::fallback()
                         } {
                             Ok(c) => {
                                 height = h;
                                 capture = Some(c);
-                                if system && let Some(a) = &mut audio {
+                                if system == Some(true)
+                                    && let Some(a) = &mut audio
+                                {
                                     match a.system_audio(true) {
                                         Ok(()) => current.system = true,
                                         Err(e) => self.note(e),

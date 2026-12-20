@@ -81,6 +81,11 @@ impl Desk {
             ("set_bookmark", _) => m["saved"] != true,
             _ => return,
         };
+        if active && op == "set_reaction" && !self.data.can(perm::REACT) {
+            self.notify("身份组无权添加回应");
+            cx.notify();
+            return;
+        }
         req["active"] = json!(active);
         self.run(req, cx);
     }
@@ -90,6 +95,9 @@ impl Desk {
         let mut choices = row().justify_between();
         for (i, symbol) in REACTIONS.into_iter().enumerate() {
             let mine = reaction(m, symbol).is_some_and(|r| r["mine"] == true);
+            if !mine && !self.data.can(perm::REACT) {
+                continue;
+            }
             choices = choices.child(
                 button(("respond", i))
                     .size(px(41.))
@@ -112,7 +120,7 @@ impl Desk {
                 s.change_message(mid, "set_bookmark", None, cx);
             })),
         );
-        if self.data.manager() {
+        if self.data.can(perm::PIN) {
             let pinned = m["pinned"] == true;
             actions = actions.child(
                 chip(

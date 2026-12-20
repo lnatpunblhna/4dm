@@ -10,6 +10,7 @@ edition = "2024"
 [dependencies]
 cpal = "0.16"
 opus1 = "0.3"
+nnnoiseless = { version = "0.5.2", default-features = false }
 sonora = "0.3"
 
 [profile.dev.package."*"]

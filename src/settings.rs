@@ -46,6 +46,18 @@ fn save_at(path: &Path, addr: &str) -> io::Result<()> {
     fs::write(&temp, addr)?;
     fs::rename(temp, path)
 }
+pub fn automatic_updates(default: bool) -> bool {
+    profile()
+        .and_then(|p| fs::read_to_string(p.join("4dm/updates.txt")))
+        .map(|s| s.trim() == "on")
+        .unwrap_or(default)
+}
+pub fn save_updates(on: bool) -> io::Result<()> {
+    save_at(
+        &profile()?.join("4dm/updates.txt"),
+        if on { "on" } else { "off" },
+    )
+}
 pub fn save(addr: &str) -> io::Result<()> {
     save_at(&profile()?.join("4dm/server.txt"), addr)
 }
@@ -59,6 +71,8 @@ pub struct Sound {
     pub volumes: [u16; 3],
     pub effects: [bool; 3],
     pub quality: usize,
+    pub ai: bool,
+    pub bitrate: usize,
 }
 impl Default for Sound {
     fn default() -> Self {
@@ -68,6 +82,8 @@ impl Default for Sound {
             volumes: [100; 3],
             effects: [true; 3],
             quality: 1,
+            ai: true,
+            bitrate: 1,
         }
     }
 }
@@ -75,7 +91,8 @@ impl Sound {
     fn parse(contents: &str) -> Self {
         let mut sound: Self = serde_json::from_str(contents).unwrap_or_default();
         sound.volumes = sound.volumes.map(|v| v.min(200));
-        sound.quality = sound.quality.min(2);
+        sound.quality = sound.quality.min(4);
+        sound.bitrate = sound.bitrate.min(2);
         sound
     }
     pub fn load() -> Self {
@@ -112,7 +129,9 @@ mod tests {
     fn sound_preferences_preserve_unicode_and_bound_values() {
         let mut sound = Sound::parse(r#"{"input":"耳机","volumes":[0,155,450],"quality":999}"#);
         assert_eq!(sound.volumes, [0, 155, 200]);
-        assert_eq!(sound.quality, 2);
+        assert_eq!(sound.quality, 4);
+        assert!(sound.ai);
+        assert_eq!(Sound::parse(r#"{"bitrate":44}"#).bitrate, 2);
         assert_eq!(sound.input.as_deref(), Some("耳机"));
         sound.effects[0] = false;
         assert_eq!(Sound::parse(&serde_json::to_string(&sound).unwrap()), sound);

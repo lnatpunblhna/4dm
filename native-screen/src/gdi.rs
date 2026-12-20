@@ -29,7 +29,7 @@ pub(super) fn desktop() -> Option<Vec<u8>> {
             if StretchBlt(dc, 0, 0, w, h, screen, 0, 0, sw, sh, SRCCOPY | CAPTUREBLT) != 0 {
                 GdiFlush();
                 let buf = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
-                for p in buf.chunks_exact(4) {
+                for p in buf.as_chunks::<4>().0 {
                     pixels.extend_from_slice(&[p[2], p[1], p[0]]);
                 }
             }
