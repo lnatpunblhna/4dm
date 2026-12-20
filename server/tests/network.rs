@@ -617,3 +617,165 @@ fn upgrading_history_starts_read_and_preserves_new_unread_after_restart() {
     let s = Running::start(&db.0);
     assert_eq!(s.ok(&b, servers)["items"][0]["unread"], 1);
 }
+
+#[test]
+fn reactions_are_idempotent_and_follow_channel_permissions() {
+    let db = Database::new();
+    let s = Running::start(&db.0);
+    let a = s.register("Admin");
+    let b = s.register("Friend");
+    let outsider = s.register("Other");
+    let g = s.ok(&a, json!({"op":"create_server","name":"Club"}));
+    let channels = s.ok(&a, json!({"op":"channels","server":g["id"]}));
+    let ch = &channels["items"][0]["id"];
+    let other = &channels["items"][1]["id"];
+    s.ok(&b, json!({"op":"join_server","invite":g["invite"]}));
+    let msg = s.ok(&a, json!({"op":"send","channel":ch,"text":"今晚开黑"}));
+    let mid = &msg["id"];
+    let mut react = json!({"op":"set_reaction","id":mid,"channel":ch,"emoji":"👍","active":true});
+    s.deny(&outsider, react.clone());
+    for (field, value) in [
+        ("emoji", json!("no")),
+        ("active", json!(1)),
+        ("channel", other.clone()),
+    ] {
+        let mut bad = react.clone();
+        bad[field] = value;
+        s.deny(&b, bad);
+    }
+    for actor in [&a, &b, &b] {
+        s.ok(actor, react.clone());
+    }
+    let history = json!({"op":"messages","channel":ch});
+    let result = s.ok(&b, history.clone());
+    assert_eq!(
+        result["items"][0]["reactions"],
+        json!([{"emoji":"👍","count":2,"mine":true}])
+    );
+    react["active"] = json!(false);
+    s.ok(&a, react.clone());
+    s.ok(&a, react.clone());
+    assert_eq!(
+        s.ok(&a, history.clone())["items"][0]["reactions"],
+        json!([{"emoji":"👍","count":1,"mine":false}])
+    );
+    assert_eq!(s.ok(&b, json!({"op":"servers"}))["items"][0]["unread"], 1);
+    s.ok(&a, json!({"op":"kick","server":g["id"],"user":b["id"]}));
+    s.deny(&b, react);
+    s.deny(&b, history);
+}
+
+#[test]
+fn channel_pins_saved_messages_and_file_filters_preserve_scope_after_restart() {
+    let db = Database::new();
+    let s = Running::start(&db.0);
+    let a = s.register("Alice");
+    let b = s.register("Bob");
+    let g = s.ok(&a, json!({"op":"create_server","name":"Club"}));
+    let channels = s.ok(&a, json!({"op":"channels","server":g["id"]}));
+    let ch = &channels["items"][0]["id"];
+    let other = &channels["items"][1]["id"];
+    s.ok(&b, json!({"op":"join_server","invite":g["invite"]}));
+    let note = s.ok(&b, json!({"op":"send","channel":ch,"text":"agenda"}));
+    let mid = &note["id"];
+    let file = s.ok(
+        &b,
+        json!({"op":"send","channel":ch,"filename":"会议.txt","data":"YQ=="}),
+    );
+    let mut pin = json!({"op":"set_pin","channel":ch,"id":mid,"active":true});
+    s.deny(&b, pin.clone());
+    s.deny(
+        &a,
+        json!({"op":"set_pin","channel":other,"id":mid,"active":true}),
+    );
+    s.ok(&a, pin.clone());
+    let save = json!({"op":"set_bookmark","channel":ch,"id":mid,"active":true});
+    s.ok(&b, save.clone());
+    s.ok(&b, save);
+    s.ok(
+        &b,
+        json!({"op":"set_reaction","channel":ch,"emoji":"❤️","id":mid,"active":true}),
+    );
+    drop(s);
+    let s = Running::start(&db.0);
+    let saved = json!({"op":"messages","channel":ch,"filter":"saved"});
+    let pins = json!({"op":"messages","channel":ch,"filter":"pinned"});
+    assert_eq!(s.ok(&a, saved.clone())["items"], json!([]));
+    let row = s.ok(&a, pins.clone());
+    assert_eq!(row["items"][0]["saved"], false);
+    assert_eq!(row["items"][0]["reactions"][0]["count"], 1);
+    assert_eq!(s.ok(&b, saved.clone())["items"][0]["pinned"], true);
+    s.deny(&a, json!({"op":"messages","channel":ch,"filter":"invalid"}));
+    s.deny(
+        &a,
+        json!({"op":"messages","channel":ch,"filter":"saved","around":mid}),
+    );
+    s.ok(
+        &b,
+        json!({"op":"edit_message","channel":ch,"id":mid,"text":"日程"}),
+    );
+    assert_eq!(s.ok(&a, pins.clone())["items"][0]["text"], "日程");
+    let files = s.ok(
+        &b,
+        json!({"op":"messages","channel":ch,"filter":"files","query":"会议"}),
+    );
+    assert_eq!(files["items"][0]["id"], file["id"]);
+    assert!(files["items"][0].get("data").is_none());
+    assert_eq!(
+        s.ok(
+            &b,
+            json!({"op":"messages","channel":ch,"filter":"files","before":file["id"]})
+        )["items"],
+        json!([])
+    );
+    pin["active"] = json!(false);
+    s.ok(&a, pin.clone());
+    assert_eq!(s.ok(&b, pins.clone())["items"], json!([]));
+    pin["active"] = json!(true);
+    s.ok(&a, pin);
+    s.ok(&a, json!({"op":"delete_message","id":mid}));
+    assert_eq!(s.ok(&b, saved)["items"], json!([]));
+    assert_eq!(s.ok(&b, pins)["items"], json!([]));
+    let conn = rusqlite::Connection::open(&db.0).unwrap();
+    for table in ["bookmarks", "message_pins", "message_reactions"] {
+        let n: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+}
+
+#[test]
+fn private_bookmarks_cannot_be_shared_or_retrieved_after_unfriending() {
+    let db = Database::new();
+    let s = Running::start(&db.0);
+    let a = s.register("Alice");
+    let b = s.register("Bob");
+    s.ok(&a, json!({"op":"add_friend","name":"Bob"}));
+    s.ok(&b, json!({"op":"accept_friend","user":a["id"]}));
+    let msg = s.ok(&a, json!({"op":"send","user":b["id"],"text":"小组讨论"}));
+    let mid = &msg["id"];
+    let saved = json!({"op":"messages","user":a["id"],"filter":"saved"});
+    let mut save = json!({"op":"set_bookmark","user":a["id"],"id":mid,"active":true});
+    let react = json!({"op":"set_reaction","user":a["id"],"id":mid,"active":true,"emoji":"🎉"});
+    s.ok(&b, save.clone());
+    s.ok(&b, react.clone());
+    s.deny(
+        &b,
+        json!({"op":"set_pin","user":a["id"],"id":mid,"active":true}),
+    );
+    assert_eq!(
+        s.ok(&a, json!({"op":"messages","user":b["id"],"filter":"saved"}))["items"],
+        json!([])
+    );
+    assert_eq!(s.ok(&b, saved.clone())["items"][0]["id"], *mid);
+    save["active"] = json!(false);
+    s.ok(&b, save.clone());
+    assert_eq!(s.ok(&b, saved.clone())["items"], json!([]));
+    save["active"] = json!(true);
+    s.ok(&b, save.clone());
+    s.ok(&a, json!({"op":"remove_friend","user":b["id"]}));
+    s.deny(&b, saved);
+    s.deny(&b, react);
+    s.deny(&b, save);
+}

@@ -84,3 +84,21 @@ CREATE TABLE IF NOT EXISTS dm_reads (
     PRIMARY KEY(reader,peer)
 );
 CREATE INDEX IF NOT EXISTS channel_activity ON messages(channel,id,sender) WHERE channel IS NOT NULL;
+
+-- These are references to live messages, never copies of text or attachments.
+CREATE TABLE IF NOT EXISTS message_reactions (
+    message INTEGER NOT NULL REFERENCES messages ON DELETE CASCADE,
+    emoji TEXT NOT NULL,
+    actor INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
+    PRIMARY KEY(message,emoji,actor)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS bookmarks (
+    reader INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
+    message INTEGER NOT NULL REFERENCES messages ON DELETE CASCADE,
+    PRIMARY KEY(reader,message)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS bookmarks_by_message ON bookmarks(message);
+CREATE TABLE IF NOT EXISTS message_pins (
+    message INTEGER PRIMARY KEY REFERENCES messages ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS channel_files ON messages(channel,id) WHERE filename IS NOT NULL;

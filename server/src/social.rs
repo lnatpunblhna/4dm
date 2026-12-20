@@ -9,6 +9,7 @@ use std::{io, path::Path, sync::Mutex};
 use uuid::Uuid;
 
 type Id = i64;
+pub const REACTIONS: [&str; 8] = ["👍", "❤️", "😂", "🎉", "🔥", "👏", "👀", "✅"];
 type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 enum Error {
@@ -102,7 +103,10 @@ impl Social {
     fn dispatch(&self, q: &Value) -> Result<Value> {
         let op = field(q, "op")?;
         if op == "hello" {
-            return Ok(json!({"version":env!("CARGO_PKG_VERSION"),"message_tools":true}));
+            return Ok(
+                json!({"version":env!("CARGO_PKG_VERSION"),"message_tools":true,
+                "message_collections":true,"reactions":REACTIONS}),
+            );
         }
         if matches!(op, "register" | "login") {
             return self.authenticate(q, op == "register");
@@ -126,9 +130,8 @@ impl Social {
             "add_friend" | "accept_friend" | "remove_friend" | "friends" => {
                 friends(&tx, me, op, q)?
             }
-            "send" | "messages" | "download" | "delete_message" | "edit_message" | "mark_read" => {
-                messages(&tx, me, op, q)?
-            }
+            "send" | "messages" | "download" | "delete_message" | "edit_message" | "mark_read"
+            | "set_pin" | "set_bookmark" | "set_reaction" => messages(&tx, me, op, q)?,
             "channels" => {
                 let mut channels = community(&tx, me, op, q)?;
                 self.calls.roster(&mut channels);
@@ -503,10 +506,16 @@ fn messages(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
     // All read, edit and reply requests use the same authorized conversation.
     let (channel, user) = match (q["channel"].as_i64(), q["user"].as_i64()) {
         (Some(c), None) => {
-            channel_role(db, c, me)?;
+            let role = channel_role(db, c, me)?;
+            if op == "set_pin" {
+                manager(&role)?;
+            }
             (Some(c), None)
         }
         (None, Some(u)) => {
+            if op == "set_pin" {
+                return Err(Client("只能置顶频道消息"));
+            }
             require_friend(db, me, u)?;
             (None, Some(u))
         }
@@ -526,6 +535,43 @@ fn messages(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
             .optional()?
             .ok_or(Client("消息不存在或已被删除"))
     };
+    if matches!(op, "set_pin" | "set_bookmark" | "set_reaction") {
+        let mid = id(q, "id")?;
+        lookup(mid)?;
+        let active = q["active"].as_bool().ok_or(Client("请指定操作状态"))?;
+        // Explicit desired state makes retries from a second device idempotent.
+        match op {
+            "set_pin" => {
+                let sql = if active {
+                    "INSERT OR IGNORE INTO message_pins(message) VALUES(?)"
+                } else {
+                    "DELETE FROM message_pins WHERE message=?"
+                };
+                db.execute(sql, [mid])?;
+            }
+            "set_bookmark" => {
+                let sql = if active {
+                    "INSERT OR IGNORE INTO bookmarks(reader,message) VALUES(?,?)"
+                } else {
+                    "DELETE FROM bookmarks WHERE reader=? AND message=?"
+                };
+                db.execute(sql, [me, mid])?;
+            }
+            _ => {
+                let emoji = field(q, "emoji")?;
+                if !REACTIONS.contains(&emoji) {
+                    return Err(Client("不支持此表情回应"));
+                }
+                let sql = if active {
+                    "INSERT OR IGNORE INTO message_reactions(message,emoji,actor) VALUES(?,?,?)"
+                } else {
+                    "DELETE FROM message_reactions WHERE message=? AND emoji=? AND actor=?"
+                };
+                db.execute(sql, params![mid, emoji, me])?;
+            }
+        }
+        return Ok(json!({"ok":true}));
+    }
     if op == "mark_read" {
         let through = id(q, "id")?;
         lookup(through)?;
@@ -579,6 +625,15 @@ fn messages(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
         }
         return Ok(json!({"id":mid}));
     }
+    let filter = match q.get("filter") {
+        None => "",
+        Some(value) => match value.as_str() {
+            Some("files") => "AND m.filename IS NOT NULL",
+            Some("pinned") if channel.is_some() => "AND pin.message IS NOT NULL",
+            Some("saved") => "AND saved.message IS NOT NULL",
+            _ => return Err(Client("无效的消息筛选条件")),
+        },
+    };
     let search = q["query"].as_str().unwrap_or("").trim();
     if search.chars().count() > 128 || search.contains(char::from(0)) {
         return Err(Client("搜索内容最长 128 个字符"));
@@ -590,8 +645,12 @@ fn messages(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
         )
     } else {
         let mid = id(q, "around")?;
-        if !search.is_empty() || !q["before"].is_null() || !q["after"].is_null() {
-            return Err(Client("定位消息时不能同时搜索或翻页"));
+        if !filter.is_empty()
+            || !search.is_empty()
+            || !q["before"].is_null()
+            || !q["after"].is_null()
+        {
+            return Err(Client("定位消息时不能同时筛选、搜索或翻页"));
         }
         match lookup(mid) {
             Ok(_) => (),
@@ -616,13 +675,16 @@ fn messages(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
     // versions are included in search results or in quoted previews.
     let sql = format!(
         "SELECT m.id,m.sender,u.name,m.body,m.sent_at,m.filename,e.edited_at,
-                q.message,q.parent,author.name,substr(coalesce(nullif(p.body,''),p.filename),1,160)
+                q.message,q.parent,author.name,substr(coalesce(nullif(p.body,''),p.filename),1,160),
+                pin.message IS NOT NULL,saved.message IS NOT NULL
          FROM messages m JOIN users u ON u.id=m.sender
+         LEFT JOIN message_pins pin ON pin.message=m.id
+         LEFT JOIN bookmarks saved ON saved.message=m.id AND saved.reader=?2
          LEFT JOIN message_edits e ON e.message=m.id
          LEFT JOIN message_replies q ON q.message=m.id
          LEFT JOIN messages p ON p.id=q.parent
          LEFT JOIN users author ON author.id=p.sender
-         WHERE {scope} AND m.id>?3 AND m.id<?4 AND
+         WHERE {scope} {filter} AND m.id>?3 AND m.id<?4 AND
            (?5='' OR instr(lower(m.body),lower(?5)) OR instr(lower(u.name),lower(?5))
                   OR instr(lower(m.filename),lower(?5)))
          ORDER BY m.id {order} LIMIT 100"
@@ -639,7 +701,10 @@ fn messages(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
                 "text": r.get::<_, String>(3)?,
                 "time": r.get::<_, Id>(4)?,
                 "file": filename.as_ref().map(|_| id),
-                "filename": filename
+                "filename": filename,
+                "pinned": r.get::<_,bool>(11)?,
+                "saved": r.get::<_,bool>(12)?,
+                "reactions": []
             });
             if let Some(time) = r.get::<_, Option<Id>>(6)? {
                 item["edited_at"] = json!(time);
@@ -657,6 +722,27 @@ fn messages(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
             Ok(item)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Aggregate just the authorized page, in one query. No actor list is sent.
+    if !items.is_empty() {
+        let ids: Vec<_> = items.iter().map(|m| &m["id"]).collect();
+        let mut stmt = db.prepare_cached(
+            "SELECT page.key,r.emoji,count(*),max(r.actor=?2)
+             FROM json_each(?1) page CROSS JOIN message_reactions r ON r.message=page.value
+             GROUP BY page.key,r.emoji ORDER BY page.key,r.emoji",
+        )?;
+        let mut rows = stmt.query(params![json!(ids).to_string(), me])?;
+        while let Some(r) = rows.next()? {
+            let index: usize = r.get(0)?;
+            items[index]["reactions"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "emoji": r.get::<_,String>(1)?,
+                    "count": r.get::<_,Id>(2)?,
+                    "mine": r.get::<_,bool>(3)?
+                }));
+        }
+    }
     if desc {
         items.reverse();
     }

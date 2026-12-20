@@ -1,19 +1,57 @@
 use super::*;
 use std::collections::BTreeMap;
 
+struct Results {
+    collection: Option<Collection>,
+    query: String,
+    pages: Vec<Id>,
+    anchor: Id,
+}
+
 #[derive(Default)]
 pub(super) struct History {
     pub enabled: bool,
     pub query: String,
+    pub collection: Option<Collection>,
     pub focus: Option<Id>,
+    results: Option<Results>,
+    pub resume: Option<Id>,
     pub reply: Option<V>,
     pub follow: bool,
     pub drafts: BTreeMap<(Id, Id), String>,
 }
 
 impl History {
+    pub fn clear_session(&mut self) {
+        *self = Self {
+            enabled: self.enabled,
+            ..Default::default()
+        };
+    }
+
+    pub fn filtered(&self) -> bool {
+        self.collection.is_some() || !self.query.is_empty()
+    }
+
+    pub fn request(&self, data: &Data, pages: &[Id], at_bottom: bool) -> V {
+        let mut req = Data::conversation(data.server, data.target, "messages");
+        if let Some(cursor) = self.before(pages, &data.messages, at_bottom) {
+            req["before"] = json!(cursor);
+        }
+        if let Some(filter) = self.collection {
+            req["filter"] = json!(filter.key());
+        }
+        if !self.query.is_empty() {
+            req["query"] = json!(self.query);
+        }
+        if let Some(mid) = self.focus {
+            req["around"] = json!(mid);
+        }
+        req
+    }
+
     pub fn is_live(&self, pages: &[Id]) -> bool {
-        self.query.is_empty() && self.focus.is_none() && pages.is_empty()
+        !self.filtered() && self.focus.is_none() && pages.is_empty()
     }
 
     pub fn before(&self, pages: &[Id], messages: &[V], at_bottom: bool) -> Option<Id> {
@@ -27,6 +65,9 @@ impl History {
 
     pub fn reset_view(&mut self) {
         self.query.clear();
+        self.collection = None;
+        self.results = None;
+        self.resume = None;
         self.focus = None;
         self.reply = None;
     }
@@ -104,8 +145,10 @@ impl Desk {
                 self.error.clear();
             } else if self.history.reply.take().is_some() {
                 focus(&self.draft, win, cx);
+            } else if self.history.results.is_some() {
+                self.back_to_results(cx);
             } else if !self.history.is_live(&self.pages) {
-                self.view_history(String::new(), None, cx);
+                self.browse(String::new(), None, cx);
             } else {
                 return;
             }
@@ -174,21 +217,57 @@ impl Desk {
         }
     }
 
-    pub(super) fn view_history(
+    fn locate(&mut self, mid: Id, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if self.history.filtered() || !self.pages.is_empty() {
+            self.history.results = Some(Results {
+                collection: self.history.collection.take(),
+                query: std::mem::take(&mut self.history.query),
+                pages: std::mem::take(&mut self.pages),
+                anchor: mid,
+            });
+        }
+        self.history.focus = Some(mid);
+        self.refresh_view(cx);
+    }
+
+    fn back_to_results(&mut self, cx: &mut Context<Self>) {
+        if !self.busy
+            && let Some(previous) = self.history.results.take()
+        {
+            self.history.collection = previous.collection;
+            self.history.query = previous.query;
+            self.pages = previous.pages;
+            self.history.focus = None;
+            self.history.resume = Some(previous.anchor);
+            self.refresh_view(cx);
+        }
+    }
+
+    pub(super) fn browse(
         &mut self,
         query: String,
-        focus: Option<Id>,
+        collection: Option<Collection>,
         cx: &mut Context<Self>,
     ) {
         if self.busy {
             return;
         }
+        self.history.collection = collection;
+        self.history.query = query;
+        self.history.focus = None;
+        self.history.results = None;
+        self.history.resume = None;
+        self.pages.clear();
+        self.refresh_view(cx);
+    }
+
+    fn refresh_view(&mut self, cx: &mut Context<Self>) {
         self.modal = None;
         self.error.clear();
-        self.history.query = query;
-        self.history.focus = focus;
         self.history.follow = true;
-        self.pages.clear();
         self.data.messages.clear();
         self.rev += 1;
         self.sync(cx);
@@ -217,15 +296,16 @@ impl Desk {
         let index = mid as usize;
         let mut buttons = row().gap(px(2.)).flex_shrink_0();
         if self.history.enabled && !self.in_call() {
-            buttons = if self.history.query.is_empty() {
+            buttons = if !self.history.filtered() {
                 buttons.child(
                     tool(("reply", index), "reply", "引用回复")
                         .on_click(cx.listener(move |s, _, w, cx| s.reply_to(mid, w, cx))),
                 )
             } else {
-                buttons.child(tool(("locate", index), "locate", "查看上下文").on_click(
-                    cx.listener(move |s, _, _, cx| s.view_history(String::new(), Some(mid), cx)),
-                ))
+                buttons.child(
+                    tool(("locate", index), "locate", "查看上下文")
+                        .on_click(cx.listener(move |s, _, _, cx| s.locate(mid, cx))),
+                )
             }
         }
         col()
@@ -256,15 +336,19 @@ impl Desk {
                 .truncate()
                 .mb(px(9.)),
         );
+        if self.collections {
+            menu = menu.child(self.quick_actions(m, cx));
+        }
         if self.history.enabled {
             menu = menu.child(
                 chip("reply-now", "reply", "引用回复")
                     .on_click(cx.listener(move |s, _, w, cx| s.reply_to(mid, w, cx))),
             );
-            if !self.history.query.is_empty() {
-                menu = menu.child(chip("locate-now", "locate", "查看上下文").on_click(
-                    cx.listener(move |s, _, _, cx| s.view_history(String::new(), Some(mid), cx)),
-                ));
+            if self.history.filtered() {
+                menu = menu.child(
+                    chip("locate-now", "locate", "查看上下文")
+                        .on_click(cx.listener(move |s, _, _, cx| s.locate(mid, cx))),
+                );
             }
             if own {
                 menu = menu
@@ -346,12 +430,18 @@ impl Desk {
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |s, _, _, cx| s.view_history(String::new(), Some(mid), cx)),
+            cx.listener(move |s, _, _, cx| s.locate(mid, cx)),
         )
     }
     pub(super) fn history_banner(&self, cx: &mut Context<Self>) -> Div {
         let search = !self.history.query.is_empty();
-        let caption = if search {
+        let caption = if let Some(filter) = self.history.collection {
+            if search {
+                format!("{} ·「{}」", filter.label(), self.history.query)
+            } else {
+                filter.label().to_owned()
+            }
+        } else if search {
             format!("搜索「{}」", self.history.query)
         } else if !self.syncing
             && self
@@ -369,7 +459,20 @@ impl Desk {
             .px(px(16.))
             .gap(px(9.))
             .flex_shrink_0()
-            .child(icon(if search { "search" } else { "locate" }, 16., MINT))
+            .when(self.history.results.is_some(), |bar| {
+                bar.child(
+                    tool("back-results", "arrow-left", "返回结果  Esc")
+                        .on_click(cx.listener(|s, _, _, cx| s.back_to_results(cx))),
+                )
+            })
+            .child(icon(
+                self.history
+                    .collection
+                    .map(Collection::icon)
+                    .unwrap_or(if search { "search" } else { "locate" }),
+                16.,
+                MINT,
+            ))
             .child(bold(caption, 13., MINT).flex_1().truncate())
             .child(
                 button("exit-history")
@@ -377,7 +480,7 @@ impl Desk {
                     .px(px(6.))
                     .child(text("回到最新", 13., WHITE))
                     .child(icon("x", 14., LIGHT))
-                    .on_click(cx.listener(|s, _, _, cx| s.view_history(String::new(), None, cx))),
+                    .on_click(cx.listener(|s, _, _, cx| s.browse(String::new(), None, cx))),
             )
     }
     pub(super) fn jump_to_latest(&self, count: Id, cx: &mut Context<Self>) -> Div {
@@ -389,14 +492,40 @@ impl Desk {
         row().justify_center().py(px(5.)).child(
             chip("new-messages", "arrow-down", &label)
                 .bg(rgb(0x225043))
-                .on_click(cx.listener(|s, _, _, cx| s.view_history(String::new(), None, cx))),
+                .on_click(cx.listener(|s, _, _, cx| s.browse(String::new(), None, cx))),
         )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Data, History, json, preview};
+    use super::{Collection, Data, History, json, preview};
+
+    #[test]
+    fn filtered_history_keeps_search_and_cursor_but_never_marks_read() {
+        let data = Data {
+            server: 3,
+            target: 7,
+            ..Default::default()
+        };
+        let mut history = History {
+            collection: Some(Collection::Saved),
+            query: "片单".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            history.request(&data, &[88], false),
+            json!({"op":"messages","channel":7,"query":"片单","filter":"saved","before":88})
+        );
+        history.query.clear();
+        assert!(!history.is_live(&[]));
+        history.reset_view();
+        assert!(history.is_live(&[]));
+        assert_eq!(
+            history.request(&data, &[], true),
+            json!({"op":"messages","channel":7})
+        );
+    }
 
     #[test]
     fn drafts_are_scoped_and_dropped_when_access_is_lost() {

@@ -1,4 +1,4 @@
-# 4dm 0.7.1 服务端与接口
+# 4dm 0.7.2 服务端与接口
 
 一个 4dmServer 进程可以托管多个社区。账号、好友、社区、频道、消息和附件存入 SQLite。WebRTC 的在线成员与待取信令保存在内存里，重启服务后需要重新加入通话。
 
@@ -72,7 +72,7 @@ print(rpc({"op": "hello"}))
 
 | op | 其他请求字段 | 成功响应 |
 |---|---|---|
-| hello | 无 | version 和 message_tools。后者为 true 时支持未读计数、引用、编辑、搜索和定位 |
+| hello | 无 | version、message_tools、message_collections、reactions。message_tools 表示支持未读计数、引用、编辑、搜索和定位。message_collections 表示支持筛选、收藏、置顶和表情回应，reactions 为可用表情数组 |
 | register | name, password | id, name, token |
 | login | name, password | id, name, token |
 | logout | 无 | 成功，注销当前令牌并移除该登录下的语音连接记录 |
@@ -108,7 +108,10 @@ print(rpc({"op": "hello"}))
 | accept_friend | user | 成功，接受对方申请 |
 | remove_friend | user | 成功，取消申请、拒绝申请或解除好友关系 |
 | send | channel 或 user，text，可传 reply_to，附件可传 filename 和 data | 消息 id |
-| messages | channel 或 user，可传 after、before、query，或单独传 around | 消息列表 |
+| messages | channel 或 user，可传 after、before、query、filter，或单独传 around | 消息列表 |
+| set_reaction | channel 或 user，id，emoji，active | 成功，添加或撤回本人的表情回应 |
+| set_bookmark | channel 或 user，id，active | 成功，收藏或取消收藏，仅当前账号可见 |
+| set_pin | channel，id，active | 成功，置顶或取消置顶，仅限所属社区的 owner 和 admin |
 | edit_message | channel 或 user，id，text | 消息 id，仅作者可修改正文，附件保持不变 |
 | mark_read | channel 或 user，id | 成功，将该对话的已读位置向前推进至指定消息 |
 | download | file | filename, data |
@@ -118,6 +121,9 @@ print(rpc({"op": "hello"}))
 - `text` 的 UTF-8 长度最多 8192 字节。纯文件消息可省略文字。附件名最多 128 字符，不可含目录或路径分隔符。附件内容用标准带填充的 Base64，原始数据最多 8 MiB。调用下载后，客户端应让用户选择本地保存位置。
 - 每条消息含 `id, sender, name, text, time, file, filename`。时间是 Unix 秒，文件 ID 是附带文件的消息 ID。无附件时最后两项均为空值。使用 `after=0` 取最新 100 条，`before=最早消息ID` 向前翻页，`after=已读最大ID` 获取后续最多 100 条。边界不含端点，列表按 ID 升序。
 - `query` 最长 128 字符，按字面子串搜索正文、发送者和文件名，忽略 ASCII 字母大小写。可配合翻页。使用 `around=消息ID` 定位时，返回该消息及其前后各至多 10 条消息。目标已删除或不属于此对话时返回空列表。
+- `filter` 可取 `files`、`saved` 或 `pinned`，分别返回当前对话内附带文件的消息、自己的收藏或频道置顶。私信不支持置顶。筛选可与搜索和翻页组合，与 `around` 互斥。列表不包含附件内容。
+- 0.7.2 消息增加布尔值 `pinned`、`saved` 和数组 `reactions`。每项回应形如 `{"emoji":"👍","count":3,"mine":true}`，表示有三人回应，其中包括自己。每位用户对同一消息的每种表情只能计一次。
+- 三个设置操作都要求 `id` 属于指定对话，`active` 必须为布尔值，重复提交相同状态不会反转结果。收藏、置顶和回应随消息删除而清除。服务器会重新检查社区成员资格或好友关系，收藏不提供额外访问权限。
 - `reply_to` 必须是同一对话内存在的消息 ID。回复的 `reply` 字段含 `id, name, text`，其中 `text` 为原文或文件名的前 160 个字符。原文删除后变为 `{"deleted":true}`。编辑正文会更新引用预览，并在原消息上增加 Unix 秒时间戳 `edited_at`。
 - `unread` 只统计已读位置之后由其他人发送的消息。社区计数为各频道之和。初次升级、加入社区和接受好友申请会将相应历史标为已读。`messages` 只读，客户端应在用户看到最新消息时调用 `mark_read`，传入实际显示的最后一条消息 ID。其他设备提交较早的位置不会造成回退。
 - 普通用户可删除本人发送的消息，owner 和 admin 可删除所属社区频道的其他消息。管理员无法查看或删除他人的私信。

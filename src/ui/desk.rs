@@ -1,6 +1,8 @@
 mod audio;
 mod chat;
+mod collections;
 use chat::{History, unread, unread_badge};
+use collections::Collection;
 mod voice;
 use super::*;
 use crate::call::Command;
@@ -75,9 +77,7 @@ impl Data {
         c: &Client,
         mut server: Id,
         mut target: Id,
-        before: Option<Id>,
-        around: Option<Id>,
-        query: &str,
+        page: V,
         read: Option<Id>,
     ) -> Result<Self, String> {
         let requested = target;
@@ -104,20 +104,11 @@ impl Data {
             target = 0;
         }
         let messages = if target > 0 {
-            let mut req = Self::conversation(server, target, "messages");
-            if target == requested
-                && let Some(cursor) = before
-            {
-                req["before"] = json!(cursor);
-            }
-            if target == requested && !query.is_empty() {
-                req["query"] = json!(query);
-            }
-            if target == requested
-                && let Some(mid) = around
-            {
-                req["around"] = json!(mid);
-            }
+            let req = if target == requested {
+                page
+            } else {
+                Self::conversation(server, target, "messages")
+            };
             list(c.rpc(req)?)
         } else {
             vec![]
@@ -173,6 +164,7 @@ pub struct Desk {
     scroll: ScrollHandle,
     pages: Vec<Id>,
     history: History,
+    collections: bool,
     modal: Option<Dialog>,
     error: String,
     info: String,
@@ -285,6 +277,7 @@ impl Desk {
             scroll: ScrollHandle::new(),
             pages: vec![],
             history: History::default(),
+            collections: false,
             modal: None,
             error: String::new(),
             info: String::new(),
@@ -376,14 +369,12 @@ impl Desk {
             self.rev,
             self.client.clone(),
         );
-        let before = self
+        let page = self
             .history
-            .before(&self.pages, &self.data.messages, self.at_bottom());
-        let query = self.history.query.clone();
-        let around = self.history.focus;
-        let task = cx.background_executor().spawn(async move {
-            Data::load(&client, server, target, before, around, &query, read)
-        });
+            .request(&self.data, &self.pages, self.at_bottom());
+        let task = cx
+            .background_executor()
+            .spawn(async move { Data::load(&client, server, target, page, read) });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |s, cx| {
@@ -399,9 +390,7 @@ impl Desk {
                             s.data.target != snapshot.target || s.data.server != snapshot.server;
                         let scroll = changed
                             || s.history.follow
-                            || (s.at_bottom()
-                                && s.data.messages.last().map(id)
-                                    != snapshot.messages.last().map(id));
+                            || (s.at_bottom() && s.data.messages != snapshot.messages);
                         s.history.follow = false;
                         if changed {
                             s.history.reset_view();
@@ -413,7 +402,7 @@ impl Desk {
                         s.history.reconcile(&snapshot);
                         s.data = snapshot;
                         if scroll
-                            && let Some(mid) = s.history.focus
+                            && let Some(mid) = s.history.resume.take().or(s.history.focus)
                             && let Some(index) = s.data.messages.iter().position(|m| id(m) == mid)
                         {
                             s.scroll.scroll_to_top_of_item(index.saturating_sub(2));
@@ -533,6 +522,7 @@ impl Desk {
         match op {
             "hello" => {
                 self.history.enabled = v["message_tools"] == true;
+                self.collections = v["message_collections"] == true;
                 if !st(&v, "version").starts_with("0.7.") {
                     self.error = "请使用 0.7 版本服务端".into();
                     return;
@@ -613,10 +603,7 @@ impl Desk {
         });
         self.clear_inputs = true;
         self.pages.clear();
-        self.history = History {
-            enabled: self.history.enabled,
-            ..Default::default()
-        };
+        self.history.clear_session();
         self.client.token.clear();
         self.user = V::Null;
         self.page = Page::Login;
@@ -714,7 +701,7 @@ impl Desk {
                     self.error = "搜索内容最长 128 个字符".into();
                     return;
                 }
-                self.view_history(a, None, cx);
+                self.browse(a, self.history.collection, cx);
                 return;
             }
             Some(Dialog::Confirm(op, n)) => {
@@ -1176,9 +1163,9 @@ impl Desk {
         if self.overlay.take().is_none() {
             match Overlay::start() {
                 Ok(o) => {
-                    o.update("4dm", &["Ctrl+Alt+O  隐藏或显示".into()]);
+                    o.update("4dm", &[]);
+                    self.notify(format!("浮窗已开启 · {}", o.shortcuts()));
                     self.overlay = Some(o);
-                    self.notify("已开启浮窗，Ctrl+Alt+P 可切换位置");
                 }
                 Err(e) => self.notify(e),
             }
@@ -1409,6 +1396,12 @@ impl Desk {
                 .on_click(cx.listener(move |s, _, w, cx| s.join_or_return(n, w, cx))),
             );
         }
+        if self.collections && n > 0 {
+            head = head
+                .gap(px(6.))
+                .px(px(if self.in_call() { 10. } else { 18. }))
+                .child(self.collection_buttons(cx));
+        }
         if self.history.enabled && n > 0 {
             head = head.child(
                 tool("search-history", "search", "搜索聊天记录  Ctrl+F")
@@ -1463,7 +1456,7 @@ impl Desk {
                         chip("latest", "refresh-cw", "回到最新").on_click(cx.listener(
                             |s, _, _, cx| {
                                 if !s.busy {
-                                    s.view_history(String::new(), None, cx);
+                                    s.browse(String::new(), None, cx);
                                 }
                             },
                         )),
@@ -1487,6 +1480,18 @@ impl Desk {
                     "正在查找…"
                 } else {
                     "没有找到匹配的消息"
+                },
+                14.,
+                SOFT,
+            ));
+        } else if d.messages.is_empty()
+            && let Some(filter) = self.history.collection
+        {
+            log = log.child(text(
+                if self.syncing {
+                    "正在加载…"
+                } else {
+                    filter.empty()
                 },
                 14.,
                 SOFT,
@@ -1560,6 +1565,12 @@ impl Desk {
                         .truncate(),
                     )
                     .child(text(t, 11., SOFT).flex_shrink_0())
+                    .when(message["pinned"] == true, |r| {
+                        r.child(icon("pin", 14., 0xf2bd69))
+                    })
+                    .when(message["saved"] == true, |r| {
+                        r.child(icon("bookmark-check", 14., MINT))
+                    })
                     .when(message["edited_at"].is_number(), |r| {
                         r.child(text("已编辑", 11., SOFT).flex_shrink_0())
                     }),
@@ -1588,6 +1599,13 @@ impl Desk {
                     ),
                 );
             }
+            if self.collections
+                && message["reactions"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+            {
+                body = body.child(self.reaction_bar(message, cx));
+            }
             log = log.child(
                 div()
                     .flex()
@@ -1603,12 +1621,12 @@ impl Desk {
             );
         }
         let mut area = col().flex_1().h_full().min_w_0().child(head);
-        if !self.history.query.is_empty() || self.history.focus.is_some() {
+        if self.history.filtered() || self.history.focus.is_some() {
             area = area.child(self.history_banner(cx));
         }
         area = area.child(log);
         if n > 0
-            && self.history.query.is_empty()
+            && !self.history.filtered()
             && self.history.focus.is_none()
             && (!self.pages.is_empty() || (!self.at_bottom() && unread(channel) > 0))
         {
@@ -1723,8 +1741,13 @@ impl Desk {
             Dialog::Settings => ("设置与扩展", "", ""),
             Dialog::Emoji => ("插入表情", "", ""),
             Dialog::Search => (
-                "搜索聊天记录",
-                "在当前会话中查找文字、发送者或文件名。",
+                match self.history.collection {
+                    Some(Collection::Files) => "搜索聊天文件",
+                    Some(Collection::Saved) => "搜索我的收藏",
+                    Some(Collection::Pinned) => "搜索频道置顶",
+                    None => "搜索聊天记录",
+                },
+                "按文字、发送者或文件名查找。",
                 "搜索",
             ),
             Dialog::Edit(_) => (
@@ -1823,19 +1846,45 @@ impl Desk {
                             .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Sound, w, cx))),
                     )
                     .child(
-                        chip(
-                            "toggle",
-                            "gamepad-2",
-                            if self.overlay.is_some() {
-                                "关闭游戏浮窗"
-                            } else {
-                                "开启游戏浮窗"
-                            },
-                        )
-                        .on_click(cx.listener(|s, _, _, cx| s.toggle_overlay(cx))),
+                        row()
+                            .gap(px(8.))
+                            .child(
+                                chip(
+                                    "toggle",
+                                    "gamepad-2",
+                                    if self.overlay.is_some() {
+                                        "关闭游戏浮窗"
+                                    } else {
+                                        "开启游戏浮窗"
+                                    },
+                                )
+                                .flex_1()
+                                .on_click(cx.listener(|s, _, _, cx| s.toggle_overlay(cx))),
+                            )
+                            .when(self.overlay.is_some(), |r| {
+                                r.child(chip("show-overlay", "eye", "显隐").on_click(cx.listener(
+                                    |s, _, _, _| {
+                                        if let Some(o) = &s.overlay {
+                                            o.toggle_visibility();
+                                        }
+                                    },
+                                )))
+                                .child(
+                                    chip("move-overlay", "move", "移动").on_click(cx.listener(
+                                        |s, _, _, _| {
+                                            if let Some(o) = &s.overlay {
+                                                o.move_corner();
+                                            }
+                                        },
+                                    )),
+                                )
+                            }),
                     )
                     .child(text(
-                        "Ctrl + Alt + O  显示或隐藏　 Ctrl + Alt + P  切换位置",
+                        self.overlay
+                            .as_ref()
+                            .map(Overlay::shortcuts)
+                            .unwrap_or("开启后可在这里调整显隐和位置。浮窗可能显示私信。"),
                         12.,
                         SOFT,
                     ))

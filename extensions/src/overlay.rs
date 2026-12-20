@@ -1,6 +1,6 @@
 //! A process-local, click-through Windows popup. No global input hooks or game process access.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ptr::{null, null_mut},
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
@@ -16,6 +16,7 @@ use windows_sys::{
 };
 
 const REFRESH: u32 = WM_APP + 7;
+const CONTROL: u32 = WM_APP + 8;
 const TOGGLE: i32 = 1;
 const MOVE: i32 = 2;
 const ROWS: usize = 4;
@@ -53,10 +54,21 @@ impl Panel {
 // Windows dispatch is thread-affine. The paint callback only borrows the last flushed snapshot.
 thread_local! {
     static PANEL: RefCell<Panel> = RefCell::new(Panel::default());
+    static HINT: Cell<&'static str> = const { Cell::new("") };
+}
+
+fn shortcut_hint(toggle: bool, movement: bool) -> &'static str {
+    match (toggle, movement) {
+        (true, true) => "Ctrl+Alt+O  显隐       Ctrl+Alt+P  移动",
+        (true, false) => "Ctrl+Alt+O  显隐       在设置中移动",
+        (false, true) => "在设置中显隐       Ctrl+Alt+P  移动",
+        (false, false) => "快捷键不可用，请在设置中显隐或移动",
+    }
 }
 
 pub struct Overlay {
     hwnd: isize,
+    hint: &'static str,
     latest: Arc<Mutex<Panel>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -77,7 +89,13 @@ impl Overlay {
                     }
                 };
                 let mut corner = 0;
-                if ready.send(Ok(hwnd as isize)).is_err() {
+                let modifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+                let hint = shortcut_hint(
+                    RegisterHotKey(hwnd, TOGGLE, modifiers, VK_O as u32) != 0,
+                    RegisterHotKey(hwnd, MOVE, modifiers, VK_P as u32) != 0,
+                );
+                HINT.set(hint);
+                if ready.send(Ok((hwnd as isize, hint))).is_err() {
                     DestroyWindow(hwnd);
                     return;
                 }
@@ -94,7 +112,7 @@ impl Overlay {
                             }
                             InvalidateRect(hwnd, null(), 0);
                         }
-                        WM_HOTKEY if msg.wParam == TOGGLE as usize => {
+                        WM_HOTKEY | CONTROL if msg.wParam == TOGGLE as usize => {
                             if IsWindowVisible(hwnd) == 0 {
                                 place(hwnd, corner);
                                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -102,7 +120,7 @@ impl Overlay {
                                 ShowWindow(hwnd, SW_HIDE);
                             }
                         }
-                        WM_HOTKEY if msg.wParam == MOVE as usize => {
+                        WM_HOTKEY | CONTROL if msg.wParam == MOVE as usize => {
                             corner = (corner + 1) % 4;
                             place(hwnd, corner);
                         }
@@ -118,12 +136,29 @@ impl Overlay {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let hwnd = rx.recv().map_err(|_| "浮窗启动失败")??;
+        let (hwnd, hint) = rx.recv().map_err(|_| "浮窗启动失败")??;
         Ok(Self {
             hwnd,
+            hint,
             latest,
             worker: Some(worker),
         })
+    }
+
+    pub fn shortcuts(&self) -> &'static str {
+        self.hint
+    }
+
+    pub fn toggle_visibility(&self) {
+        unsafe {
+            PostMessageW(self.hwnd as HWND, CONTROL, TOGGLE as usize, 0);
+        }
+    }
+
+    pub fn move_corner(&self) {
+        unsafe {
+            PostMessageW(self.hwnd as HWND, CONTROL, MOVE as usize, 0);
+        }
     }
 
     /// Use chronological order. At most the latest four lines appear.
@@ -189,12 +224,6 @@ unsafe fn create() -> Result<HWND, String> {
         }
         // Best-effort privacy protection on Windows versions that support it.
         SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        for (id, key, label) in [(TOGGLE, VK_O, "Ctrl+Alt+O"), (MOVE, VK_P, "Ctrl+Alt+P")] {
-            if RegisterHotKey(hwnd, id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, key as u32) == 0 {
-                DestroyWindow(hwnd);
-                return Err(format!("浮窗快捷键 {label} 已被占用"));
-            }
-        }
         Ok(hwnd)
     }
 }
@@ -279,6 +308,10 @@ unsafe fn paint(hwnd: HWND, panel: &Panel) {
         }
         SetBkMode(dc, TRANSPARENT as i32);
         let label = |text: &str, x: i32, y: i32, size: i32, color: u32, bold: bool| {
+            // The first WM_PAINT can arrive before a title has been supplied.
+            if text.is_empty() {
+                return;
+            }
             let font = CreateFontW(
                 -px(size),
                 0,
@@ -296,7 +329,7 @@ unsafe fn paint(hwnd: HWND, panel: &Panel) {
                 w!("Microsoft YaHei UI"),
             );
             let old = SelectObject(dc, font);
-            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let utf16: Vec<u16> = text.encode_utf16().chain([0]).collect();
             let mut rect = RECT {
                 left: px(x),
                 top: px(y),
@@ -307,7 +340,7 @@ unsafe fn paint(hwnd: HWND, panel: &Panel) {
             DrawTextW(
                 dc,
                 utf16.as_ptr(),
-                utf16.len() as i32,
+                (utf16.len() - 1) as i32,
                 &mut rect,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
@@ -330,14 +363,7 @@ unsafe fn paint(hwnd: HWND, panel: &Panel) {
                 latest,
             );
         }
-        label(
-            "Ctrl+Alt+O  显隐       Ctrl+Alt+P  移动",
-            16,
-            height - 29,
-            12,
-            MUTED,
-            false,
-        );
+        label(HINT.get(), 16, height - 29, 12, MUTED, false);
         EndPaint(hwnd, &ps);
     }
 }
@@ -358,6 +384,7 @@ mod tests {
     fn popup_is_click_through_moves_hides_and_releases_keys() {
         use std::time::Duration;
         let overlay = Overlay::start().unwrap();
+        let hint = overlay.shortcuts();
         let hwnd = overlay.hwnd as HWND;
         overlay.update("测试频道", &["4dm · 语音通话".into(), "消息预览".into()]);
         let wait = || thread::sleep(Duration::from_millis(180));
@@ -377,9 +404,23 @@ mod tests {
             PostMessageW(hwnd, WM_HOTKEY, TOGGLE as usize, 0);
             wait();
             assert_eq!(IsWindowVisible(hwnd), 0);
+            // The first instance or another process owns each global shortcut.
+            let second = Overlay::start().unwrap();
+            assert_eq!(second.shortcuts(), shortcut_hint(false, false));
+            let second_hwnd = second.hwnd as HWND;
+            wait();
+            GetWindowRect(second_hwnd, &mut before);
+            second.move_corner();
+            wait();
+            GetWindowRect(second_hwnd, &mut after);
+            assert_ne!(before.top, after.top);
+            second.toggle_visibility();
+            wait();
+            assert_eq!(IsWindowVisible(second_hwnd), 0);
+            drop(second);
             drop(overlay);
             assert_eq!(IsWindow(hwnd), 0);
         }
-        drop(Overlay::start().unwrap());
+        assert_eq!(Overlay::start().unwrap().shortcuts(), hint);
     }
 }
