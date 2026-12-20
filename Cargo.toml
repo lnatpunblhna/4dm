@@ -2,7 +2,7 @@
 license = "MIT"
 repository = "https://github.com/lnatpunblhna/4dm"
 name = "fourdm"
-version = "0.7.2"
+version = "0.7.3"
 edition = "2024"
 
 [[bin]]
@@ -15,6 +15,8 @@ resolver = "3"
 exclude = ["native-rtc","native-screen","native-audio"]
 
 [dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring","std"] }
+webpki-roots = "1"
 fourdm-server = { path = "server" }
 fourdm-extensions = { path = "extensions" }
 serde_json = "1"
@@ -70,3 +72,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sonora-fft]
 opt-level = 3
+
+[dev-dependencies]
+rcgen = "0.14"
+tempfile = "3"

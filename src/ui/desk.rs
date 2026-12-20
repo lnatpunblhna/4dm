@@ -1,6 +1,7 @@
 mod audio;
 mod chat;
 mod collections;
+mod profiles;
 use chat::{History, unread, unread_badge};
 use collections::Collection;
 mod voice;
@@ -64,6 +65,7 @@ enum Dialog {
 }
 #[derive(Default)]
 struct Data {
+    portraits: profiles::Portraits,
     servers: Vec<V>,
     channels: Vec<V>,
     members: Vec<V>,
@@ -79,6 +81,7 @@ impl Data {
         mut target: Id,
         page: V,
         read: Option<Id>,
+        portraits: profiles::Portraits,
     ) -> Result<Self, String> {
         let requested = target;
         if let Some(mid) = read {
@@ -88,7 +91,8 @@ impl Data {
             let _ = c.rpc(req);
         }
         let servers = list(c.rpc(json!({"op":"servers"}))?);
-        let friends = list(c.rpc(json!({"op":"friends"}))?);
+        let contacts = c.rpc(json!({"op":"friends"}))?;
+        let friends = list(contacts.clone());
         let (mut channels, mut members) = (vec![], vec![]);
         if server > 0 && find(&servers, server).is_null() {
             server = 0;
@@ -113,7 +117,17 @@ impl Data {
         } else {
             vec![]
         };
+        let portraits = profiles::load(
+            c,
+            portraits,
+            friends
+                .iter()
+                .chain(&members)
+                .chain(std::iter::once(&contacts["me"]))
+                .cloned(),
+        )?;
         Ok(Self {
+            portraits,
             servers,
             channels,
             members,
@@ -165,6 +179,10 @@ pub struct Desk {
     pages: Vec<Id>,
     history: History,
     collections: bool,
+    profiles: bool,
+    registration: bool,
+    direct_calls: bool,
+    retired: Vec<Picture>,
     modal: Option<Dialog>,
     error: String,
     info: String,
@@ -278,6 +296,10 @@ impl Desk {
             pages: vec![],
             history: History::default(),
             collections: false,
+            profiles: false,
+            registration: true,
+            direct_calls: false,
+            retired: vec![],
             modal: None,
             error: String::new(),
             info: String::new(),
@@ -309,6 +331,9 @@ impl Desk {
         self.info_at = Instant::now();
     }
     fn tick(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        for img in self.retired.drain(..) {
+            let _ = win.drop_image(img);
+        }
         // Keep window shortcuts reachable after a modal or chat pane closes.
         if self.page == Page::Home && !self.shortcuts.contains_focused(win, cx) {
             self.shortcuts.focus(win, cx);
@@ -369,12 +394,13 @@ impl Desk {
             self.rev,
             self.client.clone(),
         );
+        let portraits = self.data.portraits.clone();
         let page = self
             .history
             .request(&self.data, &self.pages, self.at_bottom());
         let task = cx
             .background_executor()
-            .spawn(async move { Data::load(&client, server, target, page, read) });
+            .spawn(async move { Data::load(&client, server, target, page, read, portraits) });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |s, cx| {
@@ -400,7 +426,7 @@ impl Desk {
                             s.modal = None;
                         }
                         s.history.reconcile(&snapshot);
-                        s.data = snapshot;
+                        s.install_data(snapshot);
                         if scroll
                             && let Some(mid) = s.history.resume.take().or(s.history.focus)
                             && let Some(index) = s.data.messages.iter().position(|m| id(m) == mid)
@@ -523,6 +549,9 @@ impl Desk {
             "hello" => {
                 self.history.enabled = v["message_tools"] == true;
                 self.collections = v["message_collections"] == true;
+                self.profiles = v["profiles"] == true;
+                self.registration = v["registration"] != false;
+                self.direct_calls = v["direct_calls"] == true;
                 if !st(&v, "version").starts_with("0.7.") {
                     self.error = "请使用 0.7 版本服务端".into();
                     return;
@@ -550,7 +579,7 @@ impl Desk {
                 self.data.target = id(&v);
             }
             "leave_server" => {
-                self.data = Data::default();
+                self.install_data(Data::default());
                 self.call = None;
             }
             "delete_channel" | "remove_friend" => {
@@ -560,6 +589,8 @@ impl Desk {
                 cx.write_to_clipboard(ClipboardItem::new_string(st(&v, "invite")));
                 self.notify("新邀请码已复制");
             }
+            "set_avatar" => self.notify("头像已更新"),
+            "rtc_decline" => self.notify("已拒绝来电"),
             "edit_message" => self.notify("消息已更新"),
             "send" => {
                 self.history.follow = true;
@@ -609,7 +640,7 @@ impl Desk {
         self.page = Page::Login;
         self.rev += 1;
         self.syncing = false;
-        self.data = Data::default();
+        self.install_data(Data::default());
         self.modal = None;
         self.call = None;
         self.overlay = None;
@@ -776,10 +807,16 @@ fn initials(name: &str) -> String {
 
 impl Desk {
     fn avatar(&self, n: Id, size: f32) -> impl IntoElement + use<> {
-        img(self.avatars[(n.saturating_sub(1) as usize) % 4].clone())
-            .size(px(size))
-            .rounded_full()
-            .flex_shrink_0()
+        img(self
+            .data
+            .portraits
+            .get(&n)
+            .map(|(_, img)| img)
+            .unwrap_or(&self.avatars[(n.saturating_sub(1) as usize) % 4])
+            .clone())
+        .size(px(size))
+        .rounded_full()
+        .flex_shrink_0()
     }
     fn signin(&self, cx: &mut Context<Self>) -> Div {
         let is_addr = self.page == Page::Address;
@@ -809,7 +846,11 @@ impl Desk {
                         .gap(px(9.))
                         .child(bold("服务器地址", 14., WHITE))
                         .child(field(&self.address, "globe", self.busy))
-                        .child(text("支持 IP 或域名，请在末尾加上端口号。", 13., SOFT)),
+                        .child(text(
+                            "加密连接用 tls://域名:端口。可信局域网可填 IP:端口。",
+                            13.,
+                            SOFT,
+                        )),
                 );
         } else {
             form = form
@@ -840,9 +881,13 @@ impl Desk {
                 .child(field(&self.username, "user", self.busy))
                 .child(field(&self.password, "lock", self.busy))
                 .child(text(
-                    "仅供可信网络使用，请勿复用其他服务的密码。",
+                    if self.client.secure() {
+                        "TLS 1.3 已连接 · 证书已验证"
+                    } else {
+                        "明文连接 · 仅限可信网络，请勿复用密码。"
+                    },
                     13.,
-                    SOFT,
+                    if self.client.secure() { MINT } else { 0xf2bd69 },
                 ));
         }
         form = form.child(
@@ -867,6 +912,8 @@ impl Desk {
                     .child(icon("check", 15., SOFT))
                     .child(text("验证成功后，本机会记住该地址", 13., SOFT)),
             );
+        } else if !self.registration {
+            form = form.child(text("此服务端已关闭注册，请使用已有账号。", 13., SOFT));
         } else {
             form = form.child(
                 button("mode")
@@ -1102,7 +1149,7 @@ impl Desk {
                         .justify_start()
                         .px(px(9.))
                         .when(d.target == n, |s| s.bg(rgb(BUTTON)))
-                        .child(self.avatar(n, 27.))
+                        .child(self.portrait(f, 27.))
                         .child(text(st(f, "name"), 14., WHITE).truncate().flex_1())
                         .when(unread(f) > 0, |b| b.child(unread_badge(unread(f))))
                         .when(
@@ -1140,7 +1187,11 @@ impl Desk {
                         .child(bold(st(&self.user, "name"), 14., WHITE).truncate())
                         .child(text(
                             if self.online {
-                                "已连接"
+                                if self.client.secure() {
+                                    "TLS 已连接"
+                                } else {
+                                    "明文连接"
+                                }
                             } else {
                                 "正在重试…"
                             },
@@ -1190,7 +1241,7 @@ impl Desk {
                     .justify_start()
                     .px(px(7.))
                     .gap(px(11.))
-                    .child(self.avatar(n, 34.))
+                    .child(self.portrait(m, 34.))
                     .child(
                         col()
                             .flex_1()
@@ -1236,7 +1287,7 @@ impl Desk {
                 .gap(px(12.))
                 .border_b_1()
                 .border_color(rgb(EDGE))
-                .child(self.avatar(n, 38.))
+                .child(self.portrait(v, 38.))
                 .child(bold(st(v, "name"), 15., WHITE).flex_1().truncate())
                 .when(unread(v) > 0, |b| b.child(unread_badge(unread(v))));
             line = match v["status"].as_str() {
@@ -1248,10 +1299,24 @@ impl Desk {
                         }),
                     ))
                 }
-                Some("friend") => line.child(
-                    chip(("chat", n as usize), "messages-square", "发消息")
-                        .on_click(cx.listener(move |s, _, w, cx| s.select(0, n, w, cx))),
-                ),
+                Some("friend") => line
+                    .when(self.profiles, |r| {
+                        r.child(if v["online"] == true {
+                            text("在线", 13., MINT)
+                        } else {
+                            text("离线", 13., SOFT)
+                        })
+                    })
+                    .when(self.direct_calls && self.call.is_none(), |r| {
+                        r.child(
+                            tool(("phone", n as usize), "phone", "发起好友通话")
+                                .on_click(cx.listener(move |s, _, w, cx| s.direct_call(n, w, cx))),
+                        )
+                    })
+                    .child(
+                        chip(("chat", n as usize), "messages-square", "发消息")
+                            .on_click(cx.listener(move |s, _, w, cx| s.select(0, n, w, cx))),
+                    ),
                 _ => line.child(text("等待对方接受", 13., SOFT)),
             };
             people = people.child(line.child(
@@ -1394,6 +1459,12 @@ impl Desk {
                 )
                 .h(px(36.))
                 .on_click(cx.listener(move |s, _, w, cx| s.join_or_return(n, w, cx))),
+            );
+        }
+        if self.direct_calls && n > 0 && d.server == 0 && self.call.is_none() {
+            head = head.child(
+                tool("call-friend", "phone", "发起好友通话")
+                    .on_click(cx.listener(move |s, _, w, cx| s.direct_call(n, w, cx))),
             );
         }
         if self.collections && n > 0 {
@@ -1840,6 +1911,26 @@ impl Desk {
                         )
                         .truncate(),
                     )
+                    .when(self.profiles, |card| {
+                        card.child(
+                            row()
+                                .gap(px(9.))
+                                .child(self.avatar(id(&self.user), 42.))
+                                .child(
+                                    chip("portrait", "image", "更换头像")
+                                        .on_click(cx.listener(|s, _, _, cx| s.choose_avatar(cx))),
+                                )
+                                .when(self.data.portraits.contains_key(&id(&self.user)), |r| {
+                                    r.child(
+                                        chip("reset-portrait", "rotate-ccw", "恢复默认").on_click(
+                                            cx.listener(|s, _, _, cx| {
+                                                s.run(json!({"op":"set_avatar","pixels":null}), cx)
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        )
+                    })
                     .child(
                         chip("audio-setup", "headphones", "语音与音频")
                             .h(px(38.))
@@ -2121,6 +2212,47 @@ impl Render for Desk {
                 if self.data.server != 0 {
                     content = content.child(self.members(cx));
                 }
+            }
+            if self.call.is_none()
+                && self.direct_calls
+                && let Some(caller) = self
+                    .data
+                    .friends
+                    .iter()
+                    .find(|f| f["incoming_call"].is_string())
+            {
+                let peer = id(caller);
+                let ring = st(caller, "incoming_call");
+                let decline = chip("decline-call", "phone-off", "拒绝")
+                    .bg(rgb(0x733747))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        let req = json!({"op":"rtc_decline","user":peer,"answer":ring,
+                            "session":uuid::Uuid::new_v4().simple().to_string()});
+                        s.run(req, cx);
+                    }));
+                let answer = solid("answer-call", "接听", "phone")
+                    .h(px(36.))
+                    .on_click(cx.listener(move |s, _, w, cx| s.direct_call(peer, w, cx)));
+                root = root.child(
+                    row()
+                        .h(px(60.))
+                        .flex_shrink_0()
+                        .px(px(20.))
+                        .gap(px(12.))
+                        .bg(rgb(0x1b3b33))
+                        .child(self.avatar(peer, 35.))
+                        .child(
+                            bold(
+                                format!("{} 邀请你进行语音通话", st(caller, "name")),
+                                15.,
+                                WHITE,
+                            )
+                            .flex_1()
+                            .truncate(),
+                        )
+                        .child(decline)
+                        .child(answer),
+                );
             }
             root = root.child(content);
         } else {

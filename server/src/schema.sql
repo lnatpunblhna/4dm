@@ -102,3 +102,9 @@ CREATE TABLE IF NOT EXISTS message_pins (
     message INTEGER PRIMARY KEY REFERENCES messages ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS channel_files ON messages(channel,id) WHERE filename IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS avatars (
+    user INTEGER PRIMARY KEY REFERENCES users ON DELETE CASCADE,
+    revision TEXT NOT NULL,
+    pixels BLOB NOT NULL CHECK(length(pixels)=36864)
+);

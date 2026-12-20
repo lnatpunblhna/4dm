@@ -1,4 +1,4 @@
-# 4dm 0.7.2 服务端与接口
+# 4dm 0.7.3 服务端与接口
 
 一个 4dmServer 进程可以托管多个社区。账号、好友、社区、频道、消息和附件存入 SQLite。WebRTC 的在线成员与待取信令保存在内存里，重启服务后需要重新加入通话。
 
@@ -23,16 +23,26 @@ cargo build --release --locked -p fourdm-server
 ./target/release/4dm-server 127.0.0.1:47830 --db ./4dm.sqlite3
 ```
 
-- **只在可信网络或受控加密隧道内使用。** 账号注册开放，当前 TCP 连接没有 TLS。密码、登录令牌、聊天、文件以及 WebRTC 信令在此连接上明文传输。不要开放到公网，也不要重复使用重要密码。数据库内密码采用 Argon2 存储，登录令牌仅存摘要，消息和附件在库中可读。
+### TLS 与账号管理
+
+服务端使用 `--tls-cert` 和 `--tls-key` 同时指定 PEM 证书链和未加密 PEM 私钥。证书链从服务端证书开始，后接中间证书。限制私钥的文件权限，证书续期后重启服务端。参数不完整或证书与密钥不匹配时启动失败。
+
+```sh
+./target/release/4dm-server 0.0.0.0:47830 --db ./4dm.sqlite3 --tls-cert ./fullchain.pem --tls-key ./privkey.pem --no-register
+```
+
+- 客户端填写 `tls://chat.example.com:47830`，使用证书覆盖的域名或 IP。客户端使用内置 WebPKI 根证书，可通过 `FOURDM_CA_FILE` 额外加载私有 CA 的 PEM 文件。验证失败时不会自动切换为明文。
+- 普通地址使用明文 TCP，限本机、可信局域网或受控加密隧道。TLS 端口只允许 TLS 1.3，使用原生 TCP 协议，不能直接接到仅处理 HTTP 的反向代理。
+- 默认允许账号注册。先在受控环境注册需要的账号，再用 `--no-register` 启动可禁止新增账号，已有账号仍可登录。社区邀请码只用于加入社区。服务端没有完善的防滥用和存储配额机制，请根据部署环境限制访问和请求频率。
+- 密码使用 Argon2 存储，登录令牌仅保存摘要。TLS 保护传输链路，服务端仍可读取消息、头像和附件。
 - 数据位置相对于**启动时的工作目录**。建议使用固定绝对路径。只启动一个服务端实例管理同一数据库，因为通话状态在本进程中。备份时先停服，保留数据库及同名 `-wal`、`-shm` 文件或使用 SQLite 在线备份接口。请限制文件访问并监控磁盘空间，当前没有自动附件清理。
-- WebRTC 通话由参与者之间建立媒体连接，4dmServer 只交换信令。能登录不代表媒体网络可达，跨隔离网络、受限防火墙或复杂 NAT 时可能无法通话。服务端未提供 TURN 或 SFU。
-- 此端口还支持 ECH2 临时房间。此类房间无需社区账号，按临时房间码隔离，不写入社区数据库。临时房间码和社区邀请码用途不同。多人房间需要使用支持扩展成员编号的客户端。
+- 普通模式使用 WebRTC IPv4 UDP 直连，允许旧版 ECH2 临时房间。TLS 模式通过同一端口转发 WebRTC 数据报，不支持旧版临时房间。转发采用 4dm 自有协议，未实现标准 TURN 或 SFU。
 
-## TCP 请求格式
+## TCP 请求格式## TCP 请求格式
 
-每个请求新建一条 TCP 连接，发送 5 个字节 `45 43 48 32 03`，读取服务端返回的四个 ASCII 字节 `ECH2`。之后发送 4 字节无符号大端长度和对应字节数的 UTF-8 JSON。响应同样是 4 字节大端长度和一个 JSON 对象，随后服务端关闭本次连接。收发两端的 JSON 负载上限均为 12 MiB。应用应设置超时，循环读取完整帧，遇到提前断开或超长长度应中止处理。
+每个请求新建一条 TCP 连接。TLS 模式先完成证书校验及 TLS 握手。发送 5 个字节 `45 43 48 32 03`，读取服务端返回的四个 ASCII 字节 `ECH2`。之后发送 4 字节无符号大端长度和对应字节数的 UTF-8 JSON。响应同样是 4 字节大端长度和一个 JSON 对象，随后服务端关闭本次连接。收发两端的 JSON 负载上限均为 12 MiB。应用应设置超时，循环读取完整帧，遇到提前断开或超长长度应中止处理。
 
-以下示例仅依赖 Python 标准库，调用 `hello` 检查版本。
+以下本机明文示例仅依赖 Python 标准库，调用 `hello` 检查版本。
 
 ```python
 import json
@@ -72,10 +82,14 @@ print(rpc({"op": "hello"}))
 
 | op | 其他请求字段 | 成功响应 |
 |---|---|---|
-| hello | 无 | version、message_tools、message_collections、reactions。message_tools 表示支持未读计数、引用、编辑、搜索和定位。message_collections 表示支持筛选、收藏、置顶和表情回应，reactions 为可用表情数组 |
+| hello | 无 | registration 表示是否开放注册，profiles 和 direct_calls 表示个人资料与好友通话支持。另有 version、message_tools、message_collections、reactions。message_tools 表示支持未读计数、引用、编辑、搜索和定位。message_collections 表示支持筛选、收藏、置顶和表情回应，reactions 为可用表情数组 |
 | register | name, password | id, name, token |
 | login | name, password | id, name, token |
 | logout | 无 | 成功，注销当前令牌并移除该登录下的语音连接记录 |
+| set_avatar | pixels | 成功。传 96 × 96 RGBA 原始像素的标准 Base64 字符串，或传 null 删除 |
+| avatars | ids | 至多 100 个用户 ID，返回可见头像列表，每项含 id、avatar 版本标识、pixels |
+
+头像仅向本人、已确认好友和同社区成员返回。`friends` 的好友项及 `members` 的成员项含 `online` 及可选的 `avatar`。好友列表另返回顶层 `me` 对象。头像版本变化时请求新像素即可。登录和列表刷新会更新登录会话的活跃时间，20 秒未更新后过期，多端同时登录时任一端活跃即为在线。
 
 用户名去除首尾空白后为 1–24 字符，ASCII 字母大小写不区分。密码为 8–128 字符，不可全为空白。令牌自签发起 30 天有效，登录会签发新令牌，已有令牌保留各自有效期。机器人应注册独立账号，使用相同权限规则。
 
@@ -130,7 +144,7 @@ print(rpc({"op": "hello"}))
 
 ## 语音与屏幕共享
 
-`voice_auth` 和所有 `rtc_` 请求都要求 `channel` 为当前账号有权限访问的语音频道。每次加入通话时，客户端生成一个新的 32 字节字符串作为 `session`，例如 UUID 去掉连字符后的 32 个十六进制字符。此后用同一登录令牌、频道和通话标识进行轮询与发送。
+频道通话要求 `channel` 为有权限访问的语音频道。好友通话在下表的 `rtc_` 请求中用 `user` 替换 `channel`，取值为对方的用户 ID，必须已互为好友。呼出后，对方的 `friends` 列表中该联系人携带 `incoming_call` 字符串。接听时将此值作为 `rtc_join` 的 `answer`，拒绝时传给 `rtc_decline`。邀请有效期为 45 秒，过期或撤销的来电不可接听。每次加入通话时，客户端生成一个新的 32 字节字符串作为 `session`，例如 UUID 去掉连字符后的 32 个十六进制字符。此后用同一登录令牌、频道和通话标识进行轮询与发送。
 
 | op | 其他请求字段 | 成功响应 |
 |---|---|---|
@@ -139,6 +153,9 @@ print(rpc({"op": "hello"}))
 | rtc_poll | channel, session | id, name, peers, signals |
 | rtc_signal | channel, session, to, data | 正常入队时返回成功，负载过高时额外返回 retry，to 是同一通话中另一位用户的 ID |
 | rtc_leave | channel, session | 成功 |
+| rtc_decline | user, session, answer | 成功，关闭当前待接来电 |
+
+TLS 模式使用 `rtc_join` 返回的 `relay_ticket` 建立两个独立 TLS 流。票据只对应当前成员的本次通话，禁止记录或分享。发送流先发 `ECH2` 加字节 4，接收流用字节 5。收到 `ECH2` 后发送 32 个 ASCII 字节的票据，收到字节 1 表示绑定完成。每个方向只允许绑定一次。随后每帧为大端 8 字节用户 ID、大端 2 字节数据长度和最多 4096 字节的数据报。发送时 ID 是目标，接收时 ID 是服务端确认的来源。空帧用于保活。客户端仍需定期轮询信令。
 
 语音频道不设固定人数上限。每对成员都需要建立 WebRTC 连接，实际可用规模取决于客户端性能和上行带宽。`peers` 为除本人之外的成员数组，元素含 `id, name`。`signals` 为排队的信令数组，元素含 `from, data`，返回时清空。建议每 500 毫秒轮询一次。20 秒未刷新会话将在下一次信令请求时回收，离开、踢出或注销时清除对应成员的未取信令。
 

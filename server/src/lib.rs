@@ -1,6 +1,7 @@
 //! Community service and TCP media relay for trusted networks.
 pub mod api;
 pub mod protocol;
+mod secure;
 pub mod social;
 use protocol::*;
 use social::Social;
@@ -47,9 +48,7 @@ fn relay(seats: &Seats, packet: Packet) {
 
 const RPC: u8 = 3;
 const RPC_LIMIT: usize = 12 * 1024 * 1024;
-fn rpc(socket: &mut TcpStream, social: &Social) -> io::Result<()> {
-    socket.set_read_timeout(Some(IDLE_LIMIT))?;
-    socket.set_write_timeout(Some(IDLE_LIMIT))?;
+fn rpc(socket: &mut (impl Read + Write), social: &Social) -> io::Result<()> {
     let mut header = [0; 4];
     socket.read_exact(&mut header)?;
     let length = u32::from_be_bytes(header) as usize;
@@ -93,6 +92,8 @@ fn serve(
     socket.write_all(MAGIC)?;
     let action = header[4];
     if action == RPC {
+        socket.set_read_timeout(Some(IDLE_LIMIT))?;
+        socket.set_write_timeout(Some(IDLE_LIMIT))?;
         return rpc(&mut socket, social);
     }
     if action == CHECK {
@@ -183,6 +184,7 @@ pub struct Server {
     rooms: Rooms,
     pending: Arc<AtomicUsize>,
     social: Arc<Social>,
+    tls: Option<Arc<rustls::ServerConfig>>,
 }
 impl Default for Server {
     fn default() -> Self {
@@ -191,10 +193,16 @@ impl Default for Server {
 }
 impl Server {
     pub fn open(path: &std::path::Path) -> io::Result<Self> {
+        Self::open_with_registration(path, true)
+    }
+    pub fn open_with_registration(path: &std::path::Path, registration: bool) -> io::Result<Self> {
+        let mut social = Social::open(path)?;
+        social.registration = registration;
         Ok(Self {
             rooms: Default::default(),
             pending: Default::default(),
-            social: Arc::new(Social::open(path)?),
+            social: Arc::new(social),
+            tls: None,
         })
     }
     // Bound simultaneous handshakes and RPCs. Joined room members no longer
@@ -202,14 +210,22 @@ impl Server {
     pub fn accept(&self, mut socket: TcpStream) {
         let pending = Pending(self.pending.clone());
         if pending.0.fetch_add(1, Ordering::Relaxed) >= 128 {
+            if self.tls.is_some() {
+                return;
+            }
             let _ = socket.set_write_timeout(Some(TIMEOUT));
             let _ = socket.write_all(MAGIC);
             let _ = socket.write_all(&[BUSY]);
             return;
         }
+        let tls = self.tls.clone();
         let rooms = self.rooms.clone();
         let social = self.social.clone();
         let _ = thread::Builder::new().spawn(move || {
+            if let Some(config) = tls {
+                let _ = secure::serve(socket, &social, config, pending);
+                return;
+            }
             let _ = serve(socket, &rooms, &social, pending);
             rooms.lock().unwrap().retain(|_, r| r.strong_count() != 0);
         });

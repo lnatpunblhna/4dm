@@ -8,6 +8,9 @@ target/
 *.log
 *.exe
 *.pdb
+*.pem
+*.key
+*.pfx
 *.zip
 __pycache__/
 .env

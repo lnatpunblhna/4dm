@@ -36,9 +36,12 @@ struct Running {
 }
 impl Running {
     fn start(path: &Path) -> Self {
+        Self::with_registration(path, true)
+    }
+    fn with_registration(path: &Path, registration: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let server = Server::open(path).unwrap();
+        let server = Server::open_with_registration(path, registration).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let done = stop.clone();
         let worker = thread::spawn(move || {
@@ -778,4 +781,90 @@ fn private_bookmarks_cannot_be_shared_or_retrieved_after_unfriending() {
     s.deny(&b, saved);
     s.deny(&b, react);
     s.deny(&b, save);
+}
+
+#[test]
+fn direct_calls_require_friendship_and_expire_with_the_invitation() {
+    let db = Database::new();
+    let s = Running::start(&db.0);
+    let a = s.register("Caller");
+    let b = s.register("Receiver");
+    let other = s.register("Other");
+    let sa = "a".repeat(32);
+    let sb = "b".repeat(32);
+    let start = json!({"op":"rtc_join","user":b["id"],"session":sa});
+    let poll = json!({"op":"rtc_poll","user":b["id"],"session":sa});
+    let friends = json!({"op":"friends"});
+    s.deny(&a, start.clone());
+    s.ok(&a, json!({"op":"add_friend","name":"Receiver"}));
+    s.deny(&a, start.clone());
+    s.ok(&b, json!({"op":"accept_friend","user":a["id"]}));
+    s.ok(&a, start.clone());
+    let ring = s.ok(&b, friends.clone())["items"][0]["incoming_call"].clone();
+    assert!(ring.is_string());
+    let mut answer = json!({"op":"rtc_join","user":a["id"],"answer":ring,"session":sb});
+    s.deny(&other, answer.clone());
+    s.ok(
+        &b,
+        json!({"op":"rtc_decline","user":a["id"],"answer":ring,"session":sb}),
+    );
+    s.deny(&a, poll.clone());
+    s.deny(&b, answer.clone());
+    s.ok(&a, start.clone());
+    s.deny(&b, answer.clone());
+    answer["answer"] = s.ok(&b, friends.clone())["items"][0]["incoming_call"].clone();
+    let joined = s.ok(&b, answer);
+    assert_eq!(joined["peers"][0]["id"], a["id"]);
+    assert!(s.ok(&b, friends)["items"][0]["incoming_call"].is_null());
+    s.ok(
+        &b,
+        json!({"op":"rtc_signal","user":a["id"],"session":sb,"to":a["id"],"data":{"test":true}}),
+    );
+    assert_eq!(s.ok(&a, poll.clone())["signals"][0]["from"], b["id"]);
+    s.ok(&b, json!({"op":"rtc_leave","user":a["id"],"session":sb}));
+    s.deny(&a, poll.clone());
+    s.ok(&a, start.clone());
+    s.ok(&b, json!({"op":"remove_friend","user":a["id"]}));
+    s.deny(&a, poll);
+    s.deny(&a, start);
+}
+
+#[test]
+fn avatars_and_presence_follow_membership_and_logout() {
+    let db = Database::new();
+    let s = Running::start(&db.0);
+    let a = s.register("Alice");
+    let b = s.register("Bob");
+    let group = s.ok(&a, json!({"op":"create_server","name":"Club"}));
+    let pixels = "A".repeat(49152);
+    s.deny(&a, json!({"op":"set_avatar","pixels":"YQ=="}));
+    s.ok(&a, json!({"op":"set_avatar","pixels":pixels}));
+    let get = json!({"op":"avatars","ids":[a["id"]]});
+    assert_eq!(s.ok(&b, get.clone())["items"], json!([]));
+    s.ok(&b, json!({"op":"join_server","invite":group["invite"]}));
+    let members = json!({"op":"members","server":group["id"]});
+    let roster = s.ok(&b, members.clone());
+    assert_eq!(roster["items"][0]["online"], true);
+    let images = s.ok(&b, get.clone());
+    assert_eq!(images["items"][0]["avatar"], roster["items"][0]["avatar"]);
+    assert_eq!(images["items"][0]["pixels"], pixels);
+    s.ok(&a, json!({"op":"logout"}));
+    assert_eq!(s.ok(&b, members)["items"][0]["online"], false);
+    drop(s);
+    let s = Running::with_registration(&db.0, false);
+    assert_eq!(
+        s.ok(&Value::Null, json!({"op":"hello"}))["registration"],
+        false
+    );
+    s.deny(
+        &Value::Null,
+        json!({"op":"register","name":"extra","password":"sample-password"}),
+    );
+    let a = s.ok(
+        &Value::Null,
+        json!({"op":"login","name":"Alice","password":"sample-password"}),
+    );
+    assert_eq!(s.ok(&b, get.clone())["items"][0]["pixels"], pixels);
+    s.ok(&a, json!({"op":"set_avatar","pixels":null}));
+    assert_eq!(s.ok(&b, get)["items"], json!([]));
 }

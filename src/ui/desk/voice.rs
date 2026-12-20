@@ -11,6 +11,15 @@ impl Desk {
             .as_ref()
             .is_some_and(|c| self.data.server == c.server && self.data.target == c.channel)
     }
+    pub(super) fn direct_call(&mut self, n: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.call.is_some() || find(&self.data.friends, n)["status"] != "friend" {
+            return;
+        }
+        if self.data.server != 0 || self.data.target != n {
+            self.select(0, n, w, cx);
+        }
+        self.join_or_return(n, w, cx);
+    }
     pub(super) fn join_or_return(&mut self, n: Id, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(call) = &self.call {
             self.select(call.server, call.channel, w, cx);
@@ -22,6 +31,9 @@ impl Desk {
                 st(self.data.channel(), "name"),
                 id(&self.user),
                 self.audio.prefs.clone(),
+                self.data.channel()["incoming_call"]
+                    .as_str()
+                    .map(str::to_owned),
             ) {
                 Ok(c) => {
                     self.audio.peers.clear();
@@ -357,15 +369,30 @@ impl Desk {
                     .child(icon("volume-2", 21., MINT))
                     .child(bold(c.name.clone(), 17., WHITE).truncate())
                     .child(text(
-                        format!("{} 人  ·  {:02}:{:02}", n, elapsed / 60, elapsed % 60),
+                        if c.server == 0 && n < 2 {
+                            "等待对方接听…".to_string()
+                        } else {
+                            format!("{} 人  ·  {:02}:{:02}", n, elapsed / 60, elapsed % 60)
+                        },
                         13.,
                         SOFT,
                     ))
                     .child(fill())
-                    .child(
-                        tool("call-invite", "user-plus", "邀请成员")
-                            .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Invite, w, cx))),
-                    )
+                    .child(text(
+                        if self.client.secure() {
+                            "TLS 中继"
+                        } else {
+                            "UDP 直连"
+                        },
+                        12.,
+                        MINT,
+                    ))
+                    .when(c.server != 0, |r| {
+                        r.child(
+                            tool("call-invite", "user-plus", "邀请成员")
+                                .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Invite, w, cx))),
+                        )
+                    })
                     .child(
                         tool("show-chat", "message-circle", "展开或收起文字聊天")
                             .relative()
@@ -403,11 +430,11 @@ impl Desk {
                         .justify_center()
                         .gap(px(9.))
                         .child(icon("audio-lines", 20., MINT))
-                        .child(text("正在连接语音频道…", 15., LIGHT)),
+                        .child(text("正在连接语音…", 15., LIGHT)),
                 );
             } else {
                 stage = stage.child(self.tiles(c, false, width, cx));
-                if n == 1 {
+                if n == 1 && c.server != 0 {
                     stage = stage.child(
                         row()
                             .justify_center()

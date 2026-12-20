@@ -1,4 +1,4 @@
-"""4dm v0.7 bot client. Python 3.10+, standard library, trusted networks only."""
+"""4dm v0.7 bot client. Python 3.10+. Use tls://host:port outside trusted networks."""
 from __future__ import annotations
 
 import argparse
@@ -6,6 +6,7 @@ import getpass
 import json
 import os
 import socket
+import ssl
 import struct
 import time
 
@@ -28,6 +29,11 @@ def read_exact(stream: socket.socket, size: int) -> bytes:
 
 class FourDmBot:
     def __init__(self, address: str):
+        self.tls = None
+        if address.startswith("tls://"):
+            self.tls = ssl.create_default_context(cafile=os.environ.get("FOURDM_CA_FILE"))
+            self.tls.minimum_version = ssl.TLSVersion.TLSv1_3
+            address = address.removeprefix("tls://")
         host, port = address.rsplit(":", 1)
         self.address = (host.strip("[]"), int(port))
         self.token = None
@@ -39,7 +45,8 @@ class FourDmBot:
         data = json.dumps({"op": op, **fields}, ensure_ascii=False).encode("utf-8")
         if not 0 < len(data) <= MAX_BYTES:
             raise FourDmError("请求超出 12 MiB 限制")
-        with socket.create_connection(self.address, timeout=15) as stream:
+        raw = socket.create_connection(self.address, timeout=15)
+        with (self.tls.wrap_socket(raw, server_hostname=self.address[0]) if self.tls else raw) as stream:
             stream.sendall(b"ECH2\x03")
             if read_exact(stream, 4) != b"ECH2":
                 raise FourDmError("无法识别 4dm 协议")

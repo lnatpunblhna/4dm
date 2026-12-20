@@ -5,6 +5,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 use std::{io, path::Path, sync::Mutex};
 use uuid::Uuid;
 
@@ -56,10 +60,12 @@ fn invite() -> String {
 }
 
 pub struct Social {
+    pub(crate) registration: bool,
     pub(crate) calls: crate::api::Calls,
     db: Mutex<Connection>,
     // Never keep the database locked while hashing. Bound concurrent Argon2 memory.
     auth: Mutex<()>,
+    activity: Mutex<HashMap<Vec<u8>, (Id, Instant)>>,
 }
 impl Social {
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -85,8 +91,10 @@ impl Social {
             .map_err(io::Error::other)?;
         }
         Ok(Self {
+            registration: true,
             db: Mutex::new(db),
             auth: Mutex::new(()),
+            activity: Default::default(),
             calls: Default::default(),
         })
     }
@@ -104,9 +112,12 @@ impl Social {
         let op = field(q, "op")?;
         if op == "hello" {
             return Ok(
-                json!({"version":env!("CARGO_PKG_VERSION"),"message_tools":true,
-                "message_collections":true,"reactions":REACTIONS}),
+                json!({"version":env!("CARGO_PKG_VERSION"),"registration":self.registration,"message_tools":true,
+                "message_collections":true,"reactions":REACTIONS,"direct_calls":true,"profiles":true}),
             );
+        }
+        if op == "register" && !self.registration {
+            return Err(Client("此服务端已关闭注册"));
         }
         if matches!(op, "register" | "login") {
             return self.authenticate(q, op == "register");
@@ -122,7 +133,49 @@ impl Social {
             )
             .optional()?
             .ok_or(Client("登录已过期，请重新登录"))?;
-        let out = match op {
+        let mut out = match op {
+            "set_avatar" => {
+                if q.get("pixels").is_some_and(Value::is_null) {
+                    tx.execute("DELETE FROM avatars WHERE user=?", [me])?;
+                } else {
+                    let pixels = field(q, "pixels")?;
+                    if pixels.len() != 49152 {
+                        return Err(Client("头像尺寸不正确"));
+                    }
+                    let rgba = STANDARD.decode(pixels).map_err(|_| Client("无效头像"))?;
+                    if rgba.len() != 96 * 96 * 4 {
+                        return Err(Client("无效头像"));
+                    }
+                    tx.execute(
+                        "INSERT OR REPLACE INTO avatars(user,revision,pixels) VALUES(?,?,?)",
+                        params![me, invite(), rgba],
+                    )?;
+                }
+                json!({"ok":true})
+            }
+            "avatars" => {
+                let ids = q["ids"]
+                    .as_array()
+                    .filter(|a| a.len() <= 100)
+                    .ok_or(Client("一次最多加载 100 个头像"))?;
+                if ids.iter().any(|v| v.as_i64().is_none_or(|id| id <= 0)) {
+                    return Err(Client("头像编号无效"));
+                }
+                list(
+                    &tx,
+                    "SELECT a.user,a.revision,a.pixels FROM avatars a
+                    WHERE a.user IN (SELECT value FROM json_each(?1)) AND
+                     (a.user=?2 OR EXISTS(SELECT 1 FROM friends WHERE accepted=1 AND
+                      ((sender=?2 AND recipient=a.user) OR (recipient=?2 AND sender=a.user)))
+                     OR EXISTS(SELECT 1 FROM memberships x JOIN memberships y ON x.server=y.server
+                       WHERE x.user=?2 AND y.user=a.user))",
+                    params![q["ids"].to_string(), me],
+                    |r| {
+                        Ok(json!({"id":r.get::<_,Id>(0)?,
+                    "avatar":r.get::<_,String>(1)?,"pixels":STANDARD.encode(r.get::<_,Vec<u8>>(2)?)}))
+                    },
+                )?
+            }
             "logout" => {
                 tx.execute("DELETE FROM sessions WHERE digest=?", [&key])?;
                 json!({"ok":true})
@@ -137,14 +190,63 @@ impl Social {
                 self.calls.roster(&mut channels);
                 channels
             }
-            "rtc_join" | "rtc_leave" | "rtc_signal" | "rtc_poll" => {
-                let auth = community(&tx, me, "voice_auth", q)?;
+            "rtc_join" | "rtc_leave" | "rtc_signal" | "rtc_poll" | "rtc_decline" => {
+                let auth = if !q["user"].is_null() {
+                    if !q["channel"].is_null() {
+                        return Err(Client("请选择一个通话目标"));
+                    }
+                    let other = id(q, "user")?;
+                    require_friend(&tx, me, other)?;
+                    let name: String =
+                        tx.query_row("SELECT name FROM users WHERE id=?", [me], |r| r.get(0))?;
+                    json!({"server":0,"channel":other,"id":me,"name":name})
+                } else {
+                    community(&tx, me, "voice_auth", q)?
+                };
                 self.calls.rtc(auth, &key, q)
             }
             _ => community(&tx, me, op, q)?,
         };
+        if matches!(op, "members" | "friends" | "servers" | "logout") {
+            let mut activity = self.activity.lock().unwrap();
+            activity.retain(|_, (_, seen)| seen.elapsed().as_secs() < 20);
+            if op == "logout" {
+                activity.remove(&key);
+            } else {
+                activity.insert(key.clone(), (me, Instant::now()));
+            }
+            if matches!(op, "members" | "friends") {
+                let online: HashSet<Id> = activity.values().map(|(uid, _)| *uid).collect();
+                let mut revision =
+                    tx.prepare_cached("SELECT revision FROM avatars WHERE user=?")?;
+                let mut decorate = |item: &mut Value, uid: Id| -> Result<()> {
+                    item["online"] = json!(online.contains(&uid));
+                    if let Some(rev) = revision
+                        .query_row([uid], |r| r.get::<_, String>(0))
+                        .optional()?
+                    {
+                        item["avatar"] = json!(rev);
+                    }
+                    Ok(())
+                };
+                for item in out["items"].as_array_mut().into_iter().flatten() {
+                    if op == "members" || item["status"] == "friend" {
+                        let uid = id(item, "id")?;
+                        decorate(item, uid)?;
+                    }
+                }
+                if op == "friends" {
+                    out["me"] = json!({"id":me});
+                    decorate(&mut out["me"], me)?;
+                    self.calls.incoming(me, &mut out);
+                }
+            }
+        }
         tx.commit()?;
-        if matches!(op, "kick" | "leave_server" | "delete_channel" | "logout") {
+        if matches!(
+            op,
+            "kick" | "leave_server" | "delete_channel" | "logout" | "remove_friend"
+        ) {
             self.calls.revoke(op, q, me, &key);
         }
         Ok(out)
@@ -206,6 +308,10 @@ impl Social {
             params![digest(&token), uid],
         )?;
         tx.commit()?;
+        self.activity
+            .lock()
+            .unwrap()
+            .insert(digest(&token), (uid, Instant::now()));
         Ok(json!({"id":uid,"name":name,"token":token}))
     }
 }

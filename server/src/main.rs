@@ -17,14 +17,25 @@ fn default_database(dir: &Path) -> io::Result<PathBuf> {
 fn main() -> io::Result<()> {
     let mut addr = None;
     let mut db = None;
+    let mut registration = true;
+    let (mut cert, mut key) = (None, None);
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "4dm-server [IP:PORT] [--db FILE]  (default 127.0.0.1:47830, 4dm.sqlite3)"
+                    "4dm-server [IP:PORT] [--db FILE] [--no-register] [--tls-cert chain.pem --tls-key key.pem]  (default 127.0.0.1:47830, 4dm.sqlite3)"
                 );
                 return Ok(());
+            }
+            "--no-register" => registration = false,
+            "--tls-cert" | "--tls-key" => {
+                let value = PathBuf::from(args.next().ok_or(io::ErrorKind::InvalidInput)?);
+                if arg == "--tls-cert" {
+                    cert = Some(value);
+                } else {
+                    key = Some(value);
+                }
             }
             "--db" => {
                 db = Some(PathBuf::from(args.next().ok_or(io::Error::new(
@@ -46,9 +57,22 @@ fn main() -> io::Result<()> {
         Some(path) => path,
         None => default_database(Path::new(""))?,
     };
-    let server = fourdm_server::Server::open(&db)?;
+    let mut server = fourdm_server::Server::open_with_registration(&db, registration)?;
+    let mode = match (cert, key) {
+        (Some(cert), Some(key)) => {
+            server = server.with_tls(&cert, &key)?;
+            "TLS, WebRTC relay"
+        }
+        (None, None) => "Plain TCP, trusted networks only",
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--tls-cert and --tls-key must be used together",
+            ));
+        }
+    };
     println!(
-        "4dm Server listening on {}. Database {}. Plain TCP, trusted networks only. Ctrl+C to stop.",
+        "4dm Server listening on {}. Database {}. {mode}. Registration enabled: {registration}. Ctrl+C to stop.",
         listener.local_addr()?,
         db.display()
     );

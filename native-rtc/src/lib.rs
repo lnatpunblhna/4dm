@@ -2,9 +2,8 @@
 //!
 //! One independent ICE/DTLS/SCTP association per pair, three negotiated-in-band
 //! data channels per association. Opus and call state never sit in the video
-//! frame queue. The caller transports only the SDP JSON via its authenticated
-//! signaling service. The UDP sockets have host candidates (local network and
-//! loopback); there is no public STUN dependency.
+//! frame queue. Sessions use local UDP sockets or a caller-provided datagram
+//! tunnel. Tunnel sessions never open UDP sockets or advertise real addresses.
 use mio::{Events, Interest, Poll, Token, Waker, net::UdpSocket};
 use serde_json::{Value, json};
 use std::{
@@ -109,12 +108,35 @@ pub struct Session {
 }
 impl Session {
     pub fn start(me: i64) -> Result<Self, String> {
-        Self::create(me).map_err(|e| format!("WebRTC UDP 初始化失败：{e}"))
+        Self::create(me, None).map_err(|e| format!("WebRTC UDP 初始化失败：{e}"))
     }
-    fn create(me: i64) -> io::Result<Self> {
+    pub fn relayed(me: i64) -> Result<(Self, Relay), String> {
+        let (tx, outgoing) = mpsc::sync_channel(256);
+        let (incoming, rx) = mpsc::sync_channel(256);
+        let io = RelaySockets {
+            addr: virtual_address(me),
+            tx,
+            rx,
+        };
+        let session = Self::create(me, Some(io)).map_err(|e| e.to_string())?;
+        let wake = session.wake.clone();
+        Ok((
+            session,
+            Relay {
+                incoming,
+                outgoing,
+                wake,
+            },
+        ))
+    }
+    fn create(me: i64, relay: Option<RelaySockets>) -> io::Result<Self> {
         let poll = Poll::new()?;
         let wake = Arc::new(Waker::new(poll.registry(), Token(0))?);
-        let sockets = Sockets::new(&poll)?;
+        let sockets = if let Some(io) = relay {
+            Sockets(vec![], Some(io))
+        } else {
+            Sockets::new(&poll)?
+        };
         let control = Arc::new(Mutex::new(Requests::default()));
         let notifications = Arc::new(Mutex::new(Notifications::default()));
         let (media, audio) = mpsc::sync_channel(32);
@@ -230,7 +252,24 @@ impl Drop for Session {
 
 // One socket per interface allows str0m to identify the precise destination of
 // received packets, and to send ICE checks from the advertised source address.
-struct Sockets(Vec<(SocketAddr, UdpSocket)>);
+struct Sockets(Vec<(SocketAddr, UdpSocket)>, Option<RelaySockets>);
+type Datagram = (i64, Vec<u8>);
+struct RelaySockets {
+    addr: SocketAddr,
+    tx: SyncSender<Datagram>,
+    rx: Receiver<Datagram>,
+}
+/// The caller provides a duplex tunnel. No local UDP sockets are opened.
+pub struct Relay {
+    pub incoming: SyncSender<Datagram>,
+    pub outgoing: Receiver<Datagram>,
+    pub wake: Arc<Waker>,
+}
+fn virtual_address(id: i64) -> SocketAddr {
+    // Only used inside str0m. The tunnel routes by authenticated peer ID.
+    let bytes = id.to_be_bytes();
+    SocketAddr::from(([10, bytes[4], bytes[5], bytes[6]], 10000 + bytes[7] as u16))
+}
 impl Sockets {
     fn new(poll: &Poll) -> io::Result<Self> {
         let mut ips = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
@@ -261,10 +300,15 @@ impl Sockets {
         if list.is_empty() {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
-        Ok(Self(list))
+        Ok(Self(list, None))
     }
     fn rtc(&self) -> Rtc {
         let mut rtc = Rtc::new(Instant::now());
+        if let Some(relay) = &self.1 {
+            rtc.add_local_candidate(
+                Candidate::host(relay.addr, "udp").expect("virtual ICE candidate"),
+            );
+        }
         for (addr, _) in &self.0 {
             if let Ok(c) = Candidate::host(*addr, "udp") {
                 rtc.add_local_candidate(c);
@@ -406,7 +450,10 @@ impl Link {
                     return self.rtc.is_alive();
                 }
                 Ok(Output::Transmit(t)) => {
-                    if let Some((_, socket)) = sockets.0.iter().find(|(addr, _)| *addr == t.source)
+                    if let Some(relay) = &sockets.1 {
+                        let _ = relay.tx.try_send((peer, t.contents.to_vec()));
+                    } else if let Some((_, socket)) =
+                        sockets.0.iter().find(|(addr, _)| *addr == t.source)
                     {
                         let _ = socket.send_to(&t.contents, t.destination);
                     }
@@ -503,10 +550,9 @@ impl Worker {
                     && link.seq == seq
                     && let Ok(answer) = serde_json::from_value::<SdpAnswer>(data["answer"].clone())
                     && let Some(pending) = link.pending.take()
+                    && link.rtc.sdp_api().accept_answer(pending, answer).is_err()
                 {
-                    if link.rtc.sdp_api().accept_answer(pending, answer).is_err() {
-                        peer.disconnect(n, &self.out);
-                    }
+                    peer.disconnect(n, &self.out);
                 }
             }
         }
@@ -573,6 +619,38 @@ impl Worker {
                 next = next.min(link.next);
                 if !link.queued.is_empty() {
                     next = next.min(now + Duration::from_millis(2));
+                }
+            }
+            if let Some(relay) = &self.sockets.1 {
+                for (n, packet) in relay.rx.try_iter().take(256) {
+                    let Some(peer) = self.peers.get_mut(&n) else {
+                        continue;
+                    };
+                    let Some(link) = peer.link.as_mut() else {
+                        continue;
+                    };
+                    let Ok(contents) = packet.as_slice().try_into() else {
+                        continue;
+                    };
+                    let input = Input::Receive(
+                        Instant::now(),
+                        Receive {
+                            proto: Protocol::Udp,
+                            source: virtual_address(n),
+                            destination: relay.addr,
+                            contents,
+                        },
+                    );
+                    if !link.rtc.accepts(&input) {
+                        continue;
+                    }
+                    if link.rtc.handle_input(input).is_err()
+                        || !link.drain(n, &self.sockets, &self.out)
+                    {
+                        peer.disconnect(n, &self.out);
+                    } else {
+                        next = next.min(link.next);
+                    }
                 }
             }
             let wait = next.saturating_duration_since(Instant::now());

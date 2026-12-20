@@ -1,4 +1,4 @@
-//! The server relays WebRTC signaling only. Social dispatch checks the session
+//! The server handles signaling and optional TLS datagram forwarding. Social checks the session
 //! and voice-channel membership before accessing these in-memory calls.
 use serde_json::{Value, json};
 use std::{
@@ -58,7 +58,17 @@ impl Inbox {
     }
 }
 
+type Room = (i64, i64);
+type Delivery = std::sync::mpsc::SyncSender<(i64, Vec<u8>)>;
+pub(crate) struct Route {
+    room: Room,
+    from: i64,
+    ticket: [u8; 32],
+}
 struct Peer {
+    ticket: String,
+    sending: bool,
+    delivery: Option<Delivery>,
     session: String,
     login_digest: Vec<u8>,
     name: String,
@@ -67,10 +77,22 @@ struct Peer {
 }
 
 struct Channel {
+    ring: String,
+    created: Instant,
+    answered: bool,
     server: i64,
     members: BTreeMap<i64, Peer>,
 }
 impl Channel {
+    fn active(&self) -> bool {
+        !self.members.is_empty()
+            && (self.server != 0
+                || if self.answered {
+                    self.members.len() == 2
+                } else {
+                    self.created.elapsed().as_secs() < 45
+                })
+    }
     fn retain(&mut self, keep: impl Fn(i64, &Peer) -> bool) {
         let mut departed = BTreeSet::new();
         self.members.retain(|id, peer| {
@@ -90,15 +112,85 @@ impl Channel {
 }
 
 #[derive(Default)]
-pub(crate) struct Calls(Mutex<BTreeMap<i64, Channel>>);
+pub(crate) struct Calls(Mutex<BTreeMap<Room, Channel>>);
 
 impl Calls {
+    pub(crate) fn attach(&self, ticket: &[u8; 32], delivery: Option<Delivery>) -> Option<Route> {
+        let mut calls = self.0.lock().unwrap();
+        for (&room, c) in calls.iter_mut().filter(|(_, c)| c.active()) {
+            for (&from, p) in &mut c.members {
+                if p.ticket.as_bytes() != ticket || p.seen.elapsed().as_secs() >= 20 {
+                    continue;
+                }
+                if let Some(tx) = delivery {
+                    if p.delivery.is_some() {
+                        return None;
+                    }
+                    p.delivery = Some(tx);
+                } else {
+                    if p.sending {
+                        return None;
+                    }
+                    p.sending = true;
+                }
+                return Some(Route {
+                    room,
+                    from,
+                    ticket: *ticket,
+                });
+            }
+        }
+        None
+    }
+    fn authorized<'a>(calls: &'a BTreeMap<Room, Channel>, route: &Route) -> Option<&'a Channel> {
+        let c = calls.get(&route.room)?;
+        let user = c.members.get(&route.from)?;
+        (user.ticket.as_bytes() == route.ticket && user.seen.elapsed().as_secs() < 20 && c.active())
+            .then_some(c)
+    }
+    pub(crate) fn live(&self, route: &Route) -> bool {
+        Self::authorized(&self.0.lock().unwrap(), route).is_some()
+    }
+    pub(crate) fn forward(&self, route: &Route, to: i64, data: Vec<u8>) -> bool {
+        let calls = self.0.lock().unwrap();
+        let Some(c) = Self::authorized(&calls, route) else {
+            return false;
+        };
+        if !data.is_empty()
+            && to != route.from
+            && let Some(peer) = c.members.get(&to)
+            && peer.seen.elapsed().as_secs() < 20
+            && let Some(tx) = &peer.delivery
+        {
+            let _ = tx.try_send((route.from, data));
+        }
+        true
+    }
+    pub(crate) fn incoming(&self, me: i64, items: &mut Value) {
+        let calls = self.0.lock().unwrap();
+        for f in items["items"].as_array_mut().into_iter().flatten() {
+            let Some(other) = f["id"].as_i64() else {
+                continue;
+            };
+            if f["status"] == "friend"
+                && let Some(c) = calls.get(&(me.min(other), me.max(other)))
+                && !c.answered
+                && c.active()
+                && c.members
+                    .get(&other)
+                    .is_some_and(|p| p.seen.elapsed().as_secs() < 20)
+            {
+                f["incoming_call"] = json!(c.ring);
+            }
+        }
+    }
+
     /// Only called after the database has authorized access to these channels.
     pub(crate) fn roster(&self, channels: &mut Value) {
         let calls = self.0.lock().unwrap();
         if let Some(items) = channels["items"].as_array_mut() {
             for item in items.iter_mut().filter(|item| item["kind"] == "voice") {
-                let Some(room) = item["id"].as_i64().and_then(|id| calls.get(&id)) else {
+                let Some(room) = item["id"].as_i64().and_then(|id| calls.get(&(id, 0))) else {
                     continue;
                 };
                 let ids: Vec<_> = room
@@ -118,13 +210,20 @@ impl Calls {
         let mut calls = self.0.lock().unwrap();
         calls.retain(|id, channel| {
             match op {
-                "delete_channel" if q["channel"] == *id => return false,
+                "delete_channel" if id.1 == 0 && q["channel"] == id.0 => return false,
                 "leave_server" if q["server"] == channel.server => channel.retain(|id, _| id != me),
                 "kick" if q["server"] == channel.server => channel.retain(|id, _| q["user"] != id),
+                "remove_friend"
+                    if channel.server == 0
+                        && ((id.0 == me && q["user"] == id.1)
+                            || (id.1 == me && q["user"] == id.0)) =>
+                {
+                    return false;
+                }
                 "logout" => channel.retain(|_, peer| peer.login_digest != key),
                 _ => (),
             }
-            !channel.members.is_empty()
+            channel.active()
         });
     }
 
@@ -143,14 +242,35 @@ impl Calls {
         let mut calls = self.0.lock().unwrap();
         calls.retain(|_, channel| {
             channel.retain(|_, peer| peer.seen.elapsed().as_secs() < 20);
-            !channel.members.is_empty()
+            channel.active()
         });
         let op = command["op"].as_str().unwrap_or_default();
+        let channel = if server == 0 {
+            (user.min(channel), user.max(channel))
+        } else {
+            (channel, 0)
+        };
+        if op == "rtc_decline" || (op == "rtc_join" && !command["answer"].is_null()) {
+            let ringing = server == 0
+                && calls.get(&channel).is_some_and(|c| {
+                    !c.answered && !c.members.contains_key(&user) && command["answer"] == c.ring
+                });
+            if !ringing {
+                return json!({"error":"来电已结束"});
+            }
+            if op == "rtc_decline" {
+                calls.remove(&channel);
+                return json!({"ok":true});
+            }
+        }
         if op == "rtc_join" {
             let members = &mut calls
                 .entry(channel)
                 .or_insert_with(|| Channel {
                     server,
+                    ring: uuid::Uuid::new_v4().simple().to_string(),
+                    created: Instant::now(),
+                    answered: false,
                     members: Default::default(),
                 })
                 .members;
@@ -161,6 +281,9 @@ impl Calls {
                 return json!({"error":"此账号已在通话中，请退出原通话或稍后重试"});
             }
             members.entry(user).or_insert_with(|| Peer {
+                ticket: uuid::Uuid::new_v4().simple().to_string(),
+                sending: false,
+                delivery: None,
                 session: session.into(),
                 login_digest: key.to_vec(),
                 name: auth["name"].as_str().unwrap_or_default().into(),
@@ -171,6 +294,9 @@ impl Calls {
         let Some(active) = calls.get_mut(&channel) else {
             return json!({"error":"通话已结束"});
         };
+        if server == 0 && active.members.len() == 2 {
+            active.answered = true;
+        }
         let members = &mut active.members;
         let Some(me) = members
             .get_mut(&user)
@@ -182,7 +308,7 @@ impl Calls {
         match op {
             "rtc_leave" => {
                 active.retain(|id, _| id != user);
-                if active.members.is_empty() {
+                if !active.active() {
                     calls.remove(&channel);
                 }
                 json!({"ok":true})
@@ -207,13 +333,14 @@ impl Calls {
                 json!({"ok":true})
             }
             "rtc_join" | "rtc_poll" => {
+                let ticket = (op == "rtc_join").then(|| me.ticket.clone());
                 let signals = me.inbox.drain();
                 let peers: Vec<_> = members
                     .iter()
                     .filter(|(id, _)| **id != user)
                     .map(|(id, m)| json!({"id":id,"name":m.name}))
                     .collect();
-                json!({"id":user,"name":auth["name"],"peers":peers,"signals":signals})
+                json!({"id":user,"name":auth["name"],"peers":peers,"signals":signals,"relay_ticket":ticket})
             }
             _ => json!({"error":"不支持的语音操作"}),
         }
@@ -223,6 +350,54 @@ impl Calls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_tickets_are_single_use_per_direction_and_revoked_on_exit() {
+        let calls = Calls::default();
+        let join = json!({"op":"rtc_join","session":"s".repeat(32)});
+        let ticket = |uid, channel| -> [u8; 32] {
+            let auth = json!({"id":uid,"channel":channel,"server":1,"name":"peer"});
+            let result = calls.rtc(auth, &[uid as u8], &join);
+            result["relay_ticket"]
+                .as_str()
+                .unwrap()
+                .as_bytes()
+                .try_into()
+                .unwrap()
+        };
+        let a = ticket(1, 4);
+        let b = ticket(2, 4);
+        let other = ticket(3, 9);
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        assert!(calls.attach(&[0; 32], None).is_none());
+        let send = calls.attach(&a, None).unwrap();
+        assert!(calls.attach(&a, None).is_none());
+        let recv = calls.attach(&b, Some(tx.clone())).unwrap();
+        assert!(calls.attach(&b, Some(tx)).is_none());
+        let outside = calls.attach(&other, None).unwrap();
+        assert!(calls.forward(&outside, 2, vec![9]));
+        assert!(rx.try_recv().is_err());
+        assert!(calls.forward(&send, 2, vec![42]));
+        assert_eq!(rx.try_recv().unwrap(), (1, vec![42]));
+        calls.revoke("logout", &Value::Null, 1, &[1]);
+        assert!(!calls.forward(&send, 2, vec![42]));
+        assert!(calls.live(&recv));
+        calls.revoke("delete_channel", &json!({"channel":4}), 2, &[2]);
+        assert!(!calls.live(&recv));
+    }
+
+    #[test]
+    fn unanswered_direct_call_expires_even_if_the_caller_polls() {
+        let calls = Calls::default();
+        let auth = json!({"id":1,"channel":2,"server":0,"name":"caller"});
+        let mut op = json!({"op":"rtc_join","session":"s".repeat(32)});
+        calls.rtc(auth.clone(), &[1], &op);
+        calls.0.lock().unwrap().get_mut(&(1, 2)).unwrap().created -=
+            std::time::Duration::from_secs(46);
+        op["op"] = json!("rtc_poll");
+        assert!(calls.rtc(auth, &[1], &op)["error"].is_string());
+        assert!(calls.0.lock().unwrap().is_empty());
+    }
     #[test]
     fn signaling_budget_isolated_by_sender() {
         let mut inbox = Inbox::default();

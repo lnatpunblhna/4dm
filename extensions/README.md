@@ -26,7 +26,7 @@
 
 ## 机器人
 
-examples/fourdm_bot.py 包含可导入的 FourDmBot 客户端和示例机器人。需要 Python 3.10 或更高版本，仅用标准库。使用独立普通账号并按需授予社区权限。当前 RPC 使用明文 TCP，请仅在受信网络或加密隧道内运行。勿使用其他服务的密码。
+examples/fourdm_bot.py 包含可导入的 FourDmBot 客户端和示例机器人。需要 Python 3.10 或更高版本，仅用标准库。使用独立普通账号并按需授予社区权限。地址支持 `tls://chat.example.com:47830`，使用私有 CA 时设置 `FOURDM_CA_FILE`。普通地址使用明文 TCP，仅限可信网络或加密隧道。勿使用其他服务的密码。
 
 首次注册机器人的独立账号，按提示输入密码和社区邀请码。进入 examples 目录执行
 

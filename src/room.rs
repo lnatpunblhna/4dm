@@ -7,7 +7,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(crate) fn handshake(address: &str, action: u8) -> io::Result<TcpStream> {
+pub(crate) fn connect(address: &str) -> io::Result<TcpStream> {
     let address = address.trim();
     let (host, port) = address
         .rsplit_once(':')
@@ -22,7 +22,7 @@ pub(crate) fn handshake(address: &str, action: u8) -> io::Result<TcpStream> {
     let addrs = address.to_socket_addrs()?;
     let mut last = io::ErrorKind::AddrNotAvailable.into();
     for addr in addrs.take(4) {
-        let mut socket = match TcpStream::connect_timeout(&addr, TIMEOUT) {
+        let socket = match TcpStream::connect_timeout(&addr, TIMEOUT) {
             Ok(s) => s,
             Err(e) => {
                 last = e;
@@ -32,18 +32,27 @@ pub(crate) fn handshake(address: &str, action: u8) -> io::Result<TcpStream> {
         socket.set_nodelay(true)?;
         socket.set_read_timeout(Some(TIMEOUT))?;
         socket.set_write_timeout(Some(TIMEOUT))?;
-        let mut header = [0; 5];
-        header[..4].copy_from_slice(MAGIC);
-        header[4] = action;
-        socket.write_all(&header)?;
-        let mut magic = [0; 4];
-        socket.read_exact(&mut magic)?;
-        if &magic != MAGIC {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
         return Ok(socket);
     }
     Err(last)
+}
+pub(crate) fn header(socket: &mut (impl Read + Write), action: u8) -> io::Result<()> {
+    let mut header = [0; 5];
+    header[..4].copy_from_slice(MAGIC);
+    header[4] = action;
+    socket.write_all(&header)?;
+    socket.flush()?;
+    let mut magic = [0; 4];
+    socket.read_exact(&mut magic)?;
+    if &magic != MAGIC {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+pub(crate) fn handshake(address: &str, action: u8) -> io::Result<TcpStream> {
+    let mut socket = connect(address)?;
+    header(&mut socket, action)?;
+    Ok(socket)
 }
 pub fn check(address: &str) -> io::Result<()> {
     let mut socket = handshake(address, CHECK)?;

@@ -86,6 +86,7 @@ impl Call {
         name: String,
         me: Id,
         sound: Sound,
+        answer: Option<String>,
     ) -> Result<Self, String> {
         let (tx, events) = mpsc::channel();
         let (cmd, rx) = mpsc::channel();
@@ -94,7 +95,11 @@ impl Call {
         let setup = Job {
             sound,
             client,
-            channel,
+            destination: if server == 0 {
+                json!({"user":channel,"answer":answer})
+            } else {
+                json!({"channel":channel})
+            },
             me,
             tx: tx.clone(),
             stop: stop.clone(),
@@ -185,16 +190,72 @@ impl Drop for Call {
     }
 }
 
+fn start_tunnel(
+    client: &Client,
+    ticket: &str,
+    relay: fourdm_rtc::Relay,
+    stop: Arc<AtomicBool>,
+    errors: Sender<Result<V, String>>,
+) -> std::io::Result<()> {
+    use fourdm_server::protocol::*;
+    let mut down = client.tunnel(RELAY_RECV, ticket)?;
+    let mut up = client.tunnel(RELAY_SEND, ticket)?;
+    let done = stop.clone();
+    let notify = errors.clone();
+    thread::spawn(move || {
+        while !done.load(Ordering::Acquire) {
+            match read_datagram(&mut down) {
+                Ok((0, _)) => continue,
+                Ok(packet) => {
+                    if relay.incoming.try_send(packet).is_ok() {
+                        let _ = relay.wake.wake();
+                    }
+                }
+                Err(_) => {
+                    if !done.load(Ordering::Acquire) {
+                        let _ = notify.send(Err("通话已结束或中继已断开".into()));
+                    }
+                    break;
+                }
+            }
+        }
+    });
+    thread::spawn(move || {
+        while !stop.load(Ordering::Acquire) {
+            let (peer, data) = match relay.outgoing.recv_timeout(Duration::from_secs(3)) {
+                Ok(packet) => packet,
+                Err(mpsc::RecvTimeoutError::Timeout) => (0, vec![]),
+                Err(_) => break,
+            };
+            if write_datagram(&mut up, peer, &data).is_err() {
+                let _ = errors.send(Err("中继发送失败".into()));
+                break;
+            }
+        }
+    });
+    Ok(())
+}
+
 fn signaling(
     client: Client,
-    channel: Id,
+    destination: V,
+    mut relay: Option<fourdm_rtc::Relay>,
     stop: Arc<AtomicBool>,
     out: Receiver<(Id, V)>,
     input: Sender<Result<V, String>>,
 ) {
     let session = Uuid::new_v4().simple().to_string();
     let rpc = |op: &str, to: Id, data: V| {
-        client.rpc(json!({"op":op,"channel":channel,"session":session,"to":to,"data":data}))
+        let mut req = json!({"op":op,"session":session,"to":to,"data":data});
+        if let Some(channel) = destination.get("channel") {
+            req["channel"] = channel.clone();
+        } else {
+            req["user"] = destination["user"].clone();
+            if op == "rtc_join" {
+                req["answer"] = destination["answer"].clone();
+            }
+        }
+        client.rpc(req)
     };
     let mut joined = false;
     let mut last = Instant::now();
@@ -202,6 +263,18 @@ fn signaling(
         match rpc(if joined { "rtc_poll" } else { "rtc_join" }, 0, V::Null) {
             Ok(v) => {
                 joined = true;
+                if let Some(io) = relay.take()
+                    && let Err(e) = start_tunnel(
+                        &client,
+                        v["relay_ticket"].as_str().unwrap_or_default(),
+                        io,
+                        stop.clone(),
+                        input.clone(),
+                    )
+                {
+                    let _ = input.send(Err(format!("无法开启 TLS 中继 ({e})")));
+                    break;
+                }
                 last = Instant::now();
                 if input.send(Ok(v)).is_err() {
                     break;
@@ -240,9 +313,9 @@ fn signaling(
 }
 
 struct Job {
+    destination: V,
     sound: Sound,
     client: Client,
-    channel: Id,
     me: Id,
     stop: Arc<AtomicBool>,
     tx: Sender<Update>,
@@ -266,11 +339,17 @@ impl Job {
         let _ = self.tx.send(Update::Note(n.into()));
     }
     fn run(&self) -> Result<(), String> {
-        let mut rtc = Session::start(self.me)?;
+        let (mut rtc, relay) = if self.client.secure() {
+            let (session, relay) = Session::relayed(self.me)?;
+            (session, Some(relay))
+        } else {
+            (Session::start(self.me)?, None)
+        };
+        let destination = self.destination.clone();
         let (signals, out) = mpsc::channel();
         let (input, roster) = mpsc::channel();
-        let (client, channel, stop) = (self.client.clone(), self.channel, self.stop.clone());
-        thread::spawn(move || signaling(client, channel, stop, out, input));
+        let (client, stop) = (self.client.clone(), self.stop.clone());
+        thread::spawn(move || signaling(client, destination, relay, stop, out, input));
         let mut current = Live::default();
         let mut sound = self.sound.clone();
         let mut scan = Instant::now();
@@ -662,11 +741,33 @@ mod tests {
     /// signaling thread, WebRTC connection, decoder and GPUI frame handoff.
     #[test]
     fn native_call_receives_screen_and_observes_leave() {
+        call_screen(false)
+    }
+    #[test]
+    fn tls_only_relay_transports_webrtc_screen_without_udp() {
+        call_screen(true)
+    }
+    fn call_screen(secure: bool) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let closed = stop.clone();
-        let server = fourdm_server::Server::open(std::path::Path::new(":memory:")).unwrap();
+        let mut server = fourdm_server::Server::open(std::path::Path::new(":memory:")).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let mut base = Client {
+            addr: addr.to_string(),
+            ..Default::default()
+        };
+        if secure {
+            let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+            let chain = temp.path().join("test.pem");
+            let key = temp.path().join("test.key");
+            std::fs::write(&chain, cert.cert.pem()).unwrap();
+            std::fs::write(&key, cert.signing_key.serialize_pem()).unwrap();
+            server = server.with_tls(&chain, &key).unwrap();
+            base.addr = format!("tls://{addr}");
+            base.trust = Some(crate::client::make_config(Some(chain)).unwrap());
+        }
         let worker = thread::spawn(move || {
             for socket in listener.incoming() {
                 if closed.load(Ordering::Acquire) {
@@ -675,11 +776,18 @@ mod tests {
                 server.accept(socket.unwrap());
             }
         });
+        if secure {
+            let mut bad = base.clone();
+            bad.trust = Some(crate::client::make_config(None).unwrap());
+            assert!(bad.rpc(json!({"op":"hello"})).is_err());
+            bad = base.clone();
+            bad.addr = format!("tls://localhost:{}", addr.port());
+            assert!(bad.rpc(json!({"op":"hello"})).is_err());
+            bad.addr = addr.to_string();
+            assert!(bad.rpc(json!({"op":"hello"})).is_err());
+        }
         let register = |name: &str| {
-            let mut client = Client {
-                addr: addr.to_string(),
-                token: String::new(),
-            };
+            let mut client = base.clone();
             let user = client
                 .rpc(json!({"op":"register","name":name,"password":"test-password"}))
                 .unwrap();
@@ -703,13 +811,29 @@ mod tests {
             .unwrap()["id"]
             .as_i64()
             .unwrap();
-        let call = Call::start(alice, group, channel, "Voice".into(), a, Sound::default()).unwrap();
-        let mut peer = Session::start(b).unwrap();
+        let call = Call::start(
+            alice,
+            group,
+            channel,
+            "Voice".into(),
+            a,
+            Sound::default(),
+            None,
+        )
+        .unwrap();
+        let (mut peer, relay) = if secure {
+            let (peer, relay) = Session::relayed(b).unwrap();
+            (peer, Some(relay))
+        } else {
+            (Session::start(b).unwrap(), None)
+        };
         let (signals, out) = mpsc::channel();
         let (input, roster) = mpsc::channel();
         let leave = Arc::new(AtomicBool::new(false));
         let done = leave.clone();
-        let sender = thread::spawn(move || signaling(bob, channel, done, out, input));
+        let sender = thread::spawn(move || {
+            signaling(bob, json!({"channel":channel}), relay, done, out, input)
+        });
         let mut jpeg = vec![];
         image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
             .encode_image(&image::RgbImage::new(160, 90))

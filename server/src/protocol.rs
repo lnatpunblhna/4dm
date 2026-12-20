@@ -12,6 +12,34 @@ pub const MAGIC: &[u8; 4] = b"ECH2";
 pub const CHECK: u8 = 0;
 pub const CREATE: u8 = 1;
 pub const ENTER: u8 = 2;
+pub const RELAY_SEND: u8 = 4;
+pub const RELAY_RECV: u8 = 5;
+
+/// A single WebRTC wire datagram. Zero length is reserved for a keepalive.
+pub fn write_datagram(w: &mut impl Write, peer: i64, data: &[u8]) -> io::Result<()> {
+    if data.len() > 4096 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut frame = Vec::with_capacity(10 + data.len());
+    frame.extend_from_slice(&peer.to_be_bytes());
+    frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    frame.extend_from_slice(data);
+    w.write_all(&frame)?;
+    w.flush()
+}
+pub fn read_datagram(r: &mut impl Read) -> io::Result<(i64, Vec<u8>)> {
+    let mut id = [0; 8];
+    let mut len = [0; 2];
+    r.read_exact(&mut id)?;
+    r.read_exact(&mut len)?;
+    let n = u16::from_be_bytes(len) as usize;
+    if n > 4096 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut data = vec![0; n];
+    r.read_exact(&mut data)?;
+    Ok((i64::from_be_bytes(id), data))
+}
 pub const MISSING: u8 = 4;
 pub const BUSY: u8 = 6;
 const EXTENDED_ID: u8 = 255;
