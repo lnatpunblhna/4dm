@@ -68,6 +68,7 @@ enum Dialog {
     Voice,
     Friend,
     Settings,
+    Password,
     Emoji,
     Search,
     Inbox,
@@ -220,6 +221,8 @@ pub struct Desk {
     send_receipts: bool,
     collections: bool,
     profiles: bool,
+    account_controls: bool,
+    password_fields: Option<[Entity<InputState>; 3]>,
     group_mask: i64,
     updates: updates::Updates,
     registration: bool,
@@ -356,6 +359,8 @@ impl Desk {
             send_receipts: false,
             collections: false,
             profiles: false,
+            account_controls: false,
+            password_fields: None,
             group_mask: perm::MEMBER,
             updates: updates::Updates::new(),
             registration: true,
@@ -632,11 +637,12 @@ impl Desk {
                 self.profiles = v["profiles"] == true;
                 self.registration = v["registration"] != false;
                 self.direct_calls = v["direct_calls"] == true;
-                if !["0.7.", "0.8."]
+                self.account_controls = v["account_controls"] == true;
+                if !["0.7.", "0.8.", "1.0."]
                     .iter()
                     .any(|prefix| st(&v, "version").starts_with(prefix))
                 {
-                    self.error = "请使用 0.7 或 0.8 版本服务端".into();
+                    self.error = "请使用 0.7、0.8 或 1.0 版本服务端".into();
                     return;
                 }
                 if settings::save(&self.client.addr).is_err() {
@@ -686,6 +692,12 @@ impl Desk {
             }
             "assign_group" => self.notify("成员身份组已更新"),
             "delete_group" => self.notify("身份组已删除"),
+            "logout_others" => self.notify(format!("已退出 {} 个其他登录", v["revoked"])),
+            "change_password" => {
+                self.logout();
+                self.notify("密码已修改，请重新登录");
+                return;
+            }
             "set_avatar" => self.notify("头像已更新"),
             "rtc_decline" => self.notify("已拒绝来电"),
             "edit_message" => self.notify("消息已更新"),
@@ -751,6 +763,28 @@ impl Desk {
     fn open(&mut self, d: Dialog, win: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
+        }
+        if d == Dialog::Password {
+            let fields = ["当前密码", "新密码（8 到 128 个字符）", "再次输入新密码"]
+                .map(|label| cx.new(|cx| InputState::new(win, cx).masked(true).placeholder(label)));
+            for (i, field) in fields.iter().enumerate() {
+                cx.subscribe_in(field, win, move |s, _, event, win, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. })
+                        && !s.busy
+                        && let Some(inputs) = &s.password_fields
+                    {
+                        if let Some(next) = inputs.get(i + 1) {
+                            focus(next, win, cx);
+                        } else {
+                            s.submit(win, cx);
+                            cx.notify();
+                        }
+                    }
+                })
+                .detach();
+            }
+            focus(&fields[0], win, cx);
+            self.password_fields = Some(fields);
         }
         if d == Dialog::Settings {
             self.section = Section::Account;
@@ -867,6 +901,17 @@ impl Desk {
                 }
                 self.browse(a, self.history.collection, win, cx);
                 return;
+            }
+            Some(Dialog::Password) => {
+                let Some([old, new, repeat]) = &self.password_fields else {
+                    return;
+                };
+                let new = new.read(cx).value().to_string();
+                if new != repeat.read(cx).value().as_ref() {
+                    self.error = "两次输入的新密码不一致".into();
+                    return;
+                }
+                json!({"op":"change_password","password":old.read(cx).value().to_string(),"new_password":new})
             }
             Some(Dialog::Confirm(op, n)) => {
                 json!({"op":op,"server":self.data.server,"user":n,"channel":n,"id":n})
@@ -2119,6 +2164,11 @@ impl Desk {
             ),
             Dialog::Volume(_) => ("成员音量", "", ""),
             Dialog::Settings => ("设置与扩展", "", ""),
+            Dialog::Password => (
+                "修改密码",
+                "所有登录将失效，当前通话和草稿也会清除。",
+                "修改并重新登录",
+            ),
             Dialog::Emoji => ("插入表情", "", ""),
             Dialog::Inbox => ("收件箱", "", ""),
             Dialog::Search => (
@@ -2167,6 +2217,7 @@ impl Desk {
             Dialog::Confirm(op, _) => (
                 "确认操作",
                 match op {
+                    "logout_others" => "仅保留当前登录，其他登录的通话也会结束。",
                     "remove_friend" => "移除该好友或取消这条申请？",
                     "delete_message" => "永久删除这条消息及附件？",
                     "delete_group" => "删除身份组？组内所有人将恢复普通成员权限，包括发言和语音。",
@@ -2318,6 +2369,13 @@ impl Desk {
             }
             Dialog::Message(mid) => card = card.child(self.message_menu(mid, cx)),
             Dialog::Search => card = card.child(field(&self.arg, "search", false)),
+            Dialog::Password => {
+                if let Some(fields) = &self.password_fields {
+                    for input in fields {
+                        card = card.child(field(input, "lock", self.busy));
+                    }
+                }
+            }
             Dialog::Confirm(..) => (),
             _ => card = card.child(field(&self.arg, "pencil", self.busy)),
         }
@@ -2385,6 +2443,9 @@ impl Desk {
 
 impl Render for Desk {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.modal != Some(Dialog::Password) {
+            self.password_fields = None;
+        }
         if std::mem::take(&mut self.clear_inputs) {
             cx.defer_in(w, |s, w, cx| {
                 clear(&s.password, w, cx);

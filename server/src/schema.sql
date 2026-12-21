@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     user INTEGER NOT NULL REFERENCES users,
     expires INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS session_user ON sessions(user);
 CREATE INDEX IF NOT EXISTS session_expiry ON sessions(expires);
 
 CREATE TABLE IF NOT EXISTS servers (

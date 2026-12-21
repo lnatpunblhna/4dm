@@ -254,6 +254,30 @@ impl Desk {
                                         BUTTON,
                                     )),
                             )
+                            .when(self.account_controls, |panel| {
+                                panel.child(
+                                    row()
+                                        .gap(px(12.))
+                                        .h(px(60.))
+                                        .border_t_1()
+                                        .border_color(rgb(EDGE))
+                                        .child(chip("password", "lock", "修改密码").on_click(
+                                            cx.listener(|s, _, w, cx| {
+                                                s.open(Dialog::Password, w, cx)
+                                            }),
+                                        ))
+                                        .child(
+                                            chip("logout-others", "log-out", "退出其他登录")
+                                                .on_click(cx.listener(|s, _, w, cx| {
+                                                    s.open(
+                                                        Dialog::Confirm("logout_others", 0),
+                                                        w,
+                                                        cx,
+                                                    )
+                                                })),
+                                        ),
+                                )
+                            })
                             .child(
                                 row().h(px(60.)).border_t_1().border_color(rgb(EDGE)).child(
                                     quiet_button("logout")

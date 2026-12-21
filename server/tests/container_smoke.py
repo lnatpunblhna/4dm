@@ -24,6 +24,8 @@ def web_check(port, alice, bob, channel, thread):
 
     post("/api", {"op": "hello"}, origin="https://unrelated.invalid", status=403)
     post("/api", {"op": "servers", "token": alice.token}, status=401)
+    for op in ("change_password", "logout_others"):
+        post("/api", {"op": op, "token": alice.token}, status=401)
     post("/api", {"op": "rtc_join"}, alice.token, status=403)
     assert "error" in post("/api", {"op": "kick", "server": alice.request("servers")["items"][0]["id"], "user": alice.request("friends")["me"]["id"]}, bob.token)
     q = {"op": "messages", "channel": channel}

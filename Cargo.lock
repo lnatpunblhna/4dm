@@ -2250,7 +2250,7 @@ dependencies = [
 
 [[package]]
 name = "fourdm"
-version = "0.8.3"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "cpal",
@@ -2317,7 +2317,7 @@ dependencies = [
 
 [[package]]
 name = "fourdm-server"
-version = "0.8.3"
+version = "1.0.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -2328,6 +2328,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "uuid",
 ]

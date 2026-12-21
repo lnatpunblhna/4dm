@@ -1,4 +1,4 @@
-# 4dm 0.8.3 服务端与接口
+# 4dm 1.0.0 服务端与接口
 
 ## 社区身份组权限
 
@@ -30,6 +30,20 @@
 cargo build --release --locked -p fourdm-server
 ./target/release/4dm-server 127.0.0.1:47830 --db ./4dm.sqlite3
 ```
+
+### 备份与恢复
+
+1.0 起，可在服务运行期间创建 SQLite 快照。请显式指定正在使用的数据库文件，以及有写权限的目录下尚不存在的目标文件。此命令执行后退出，不监听端口。
+
+```powershell
+.\4dmServer.exe --db .\4dm.sqlite3 --backup-to .\before-upgrade.sqlite3
+```
+
+Linux 下使用 `4dm-server --db /data/4dm.sqlite3 --backup-to /data/before-upgrade.sqlite3`。在 Compose 中可在这条命令前加 `docker compose exec server`。请将生成的文件复制到独立的受保护存储。
+
+- 命令包含已提交的 WAL 数据，清除副本中的登录会话，检查 SQLite 完整性及外键后才写出目标文件。目标文件或其日志已存在时拒绝写入。失败时请确认源路径、读写权限和可用空间，并换一个新文件名重试。
+- 备份含账号密码摘要、消息和附件，未加密。证书、私钥、ICE 配置和客户端设置需另行保管。
+- 恢复时先停服，保留原库和关联日志。将快照复制到空目录中，使用 `--db` 指向复制出来的文件，按原来的端口和配置重启。不要混用旧库的 `-wal`、`-shm` 或 `-journal` 文件。所有人需重新登录，密码、成员权限和邀请码也会回到快照时的状态。
 
 ### 网页入口
 
@@ -80,7 +94,7 @@ docker load -i 4dm-server-linux-amd64.tar.gz
 docker run -d --name fourdm --init --restart unless-stopped \
   --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
   -v fourdm-data:/data -p 127.0.0.1:47830:47830 -p 127.0.0.1:8787:8787 \
-  localhost/4dm-server:0.8.3 --web 0.0.0.0:8787
+  localhost/4dm-server:1.0.0 --web 0.0.0.0:8787
 ```
 
 Compose 停服备份示例（在仓库根目录执行）。
@@ -161,10 +175,14 @@ print(rpc({"op": "hello"}))
 | register | name, password | id, name, token |
 | login | name, password | id, name, token |
 | logout | 无 | 成功，注销当前令牌并移除该登录下的语音连接记录 |
+| logout_others | 无 | 保留当前令牌，注销本人的其他令牌并返回 `revoked` 数量 |
+| change_password | password, new_password | 验证当前密码并更新，注销本人的所有令牌，返回 `ok` |
 | set_avatar | pixels | 成功。传 96 × 96 RGBA 原始像素的标准 Base64 字符串，或传 null 删除 |
 | avatars | ids | 至多 100 个用户 ID，返回可见头像列表，每项含 id、avatar 版本标识、pixels |
 
 头像仅向本人、已确认好友和同社区成员返回。`friends` 的好友项及 `members` 的成员项含 `online` 及可选的 `avatar`。好友列表另返回顶层 `me` 对象。头像版本变化时请求新像素即可。登录和列表刷新会更新登录会话的活跃时间，20 秒未更新后过期，多端同时登录时任一端活跃即为在线。
+
+当 `hello.account_controls` 为真时可调用 `logout_others` 和 `change_password`。令牌失效时同步移除对应的原生和网页通话席位。
 
 用户名去除首尾空白后为 1–24 字符，ASCII 字母大小写不区分。密码为 8–128 字符，不可全为空白。令牌自签发起 30 天有效，登录会签发新令牌，已有令牌保留各自有效期。机器人应注册独立账号，使用相同权限规则。
 

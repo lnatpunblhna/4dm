@@ -1263,3 +1263,99 @@ fn browser_and_native_friend_calls_are_independent_and_both_revoked() {
     s.deny(&a, web_poll);
     s.deny(&a, native_poll);
 }
+
+#[test]
+fn account_controls_revoke_only_intended_sessions_and_calls() {
+    let s = Running::start(Path::new(":memory:"));
+    let empty = &Value::Null;
+    assert_eq!(s.ok(empty, json!({"op":"hello"}))["account_controls"], true);
+    let me = s.register("owner");
+    let other = s.register("friend");
+    let login = json!({"op":"login","name":"owner","password":"sample-password"});
+    let alt = s.ok(empty, login.clone());
+    let group = s.ok(&me, json!({"op":"create_server","name":"test"}));
+    let channels = json!({"op":"channels","server":group["id"]});
+    let voice = s.ok(&me, channels.clone())["items"][1]["id"].clone();
+    let join = json!({"op":"rtc_join","channel":voice,"session":"s".repeat(32)});
+    s.ok(&alt, join.clone());
+    let change =
+        json!({"op":"change_password","password":"sample-password","new_password":"new-password"});
+    s.deny(empty, change.clone());
+    for (old, new) in [
+        ("wrong-password", "new-password"),
+        ("sample-password", "short"),
+        ("sample-password", "sample-password"),
+    ] {
+        s.deny(
+            &me,
+            json!({"op":"change_password","password":old,"new_password":new}),
+        );
+    }
+    s.ok(&alt, channels.clone());
+    assert_eq!(
+        s.ok(&me, json!({"op":"logout_others","user":other["id"]}))["revoked"],
+        1
+    );
+    s.deny(&alt, channels.clone());
+    s.deny(&alt, change.clone());
+    s.ok(&me, join.clone());
+    let alt = s.ok(empty, login.clone());
+    s.ok(&me, change);
+    let servers = json!({"op":"servers"});
+    s.deny(&me, servers.clone());
+    s.deny(&alt, servers.clone());
+    s.ok(&other, servers);
+    s.deny(empty, login);
+    let fresh = s.ok(
+        empty,
+        json!({"op":"login","name":"owner","password":"new-password"}),
+    );
+    assert_eq!(fresh["id"], me["id"]);
+    s.ok(&fresh, join);
+}
+
+#[test]
+fn live_backup_restores_data_without_sessions_and_never_overwrites() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.sqlite3");
+    let dest = dir.path().join("备份.sqlite3");
+    let backup = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_4dm-server"))
+            .current_dir(dir.path())
+            .args(["--db", "live.sqlite3", "--backup-to", "备份.sqlite3"])
+            .output()
+            .unwrap()
+    };
+    assert!(!backup().status.success());
+    assert!(!source.exists() && !dest.exists());
+    let live = Running::start(&source);
+    let owner = live.register("owner");
+    let group = live.ok(&owner, json!({"op":"create_server","name":"persist"}));
+    let channels = live.ok(&owner, json!({"op":"channels","server":group["id"]}));
+    let channel = &channels["items"][0]["id"];
+    live.ok(
+        &owner,
+        json!({"op":"send","channel":channel,"text":"snapshot"}),
+    );
+    let result = backup();
+    assert!(result.status.success(), "{:?}", result);
+    live.ok(
+        &owner,
+        json!({"op":"send","channel":channel,"text":"later"}),
+    );
+    assert!(!backup().status.success());
+    let restored = Running::start(&dest);
+    let messages = json!({"op":"messages","channel":channel});
+    restored.deny(&owner, messages.clone());
+    let user = restored.ok(
+        &Value::Null,
+        json!({"op":"login","name":"owner","password":"sample-password"}),
+    );
+    let page = restored.ok(&user, messages.clone());
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["text"], "snapshot");
+    assert_eq!(
+        live.ok(&owner, messages)["items"].as_array().unwrap().len(),
+        2
+    );
+}

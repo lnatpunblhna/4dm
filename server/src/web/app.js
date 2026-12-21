@@ -105,6 +105,9 @@ function modal(title, ...nodes) {
   if (!$("modal").open) $("modal").showModal();
 }
 const close = () => $("modal").close();
+$("modal").addEventListener("close", () => {
+  if (!$("modal").open) $("panel").replaceChildren();
+});
 $("modal").querySelector("button").append(icon("close"));
 $("modal").querySelector("button").onclick = close;
 let toastTimer;
@@ -242,6 +245,7 @@ const settings = community({
   notice,
   refreshNav,
   personAction,
+  reset,
 });
 async function api(op, args = {}, keepalive = false, signal = null) {
   const headers = { "Content-Type": "application/json" };
@@ -524,7 +528,10 @@ function roster() {
       const b = btn(
         m.name,
         null,
-        () => (m.id === me.id ? settings.avatar(me) : settings.member(server(), m, groups, friends)),
+        () =>
+          m.id === me.id
+            ? settings.avatar(me, info.account_controls)
+            : settings.member(server(), m, groups, friends),
         "person",
         avatar(m, true),
       );
@@ -1412,7 +1419,7 @@ wire("menu", "menu", () => drawer(true));
 wire("search", "search", search, "搜索　Ctrl K");
 wire("invite", "invite", invite);
 wire("manage", "shield", () => settings.manage(server(), groups, channels));
-$("myAvatar").onclick = () => settings.avatar(me);
+$("myAvatar").onclick = () => settings.avatar(me, info.account_controls);
 wire("people", "people", () =>
   matchMedia("(max-width:1050px)").matches
     ? modal("社区成员", ...roster())

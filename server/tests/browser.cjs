@@ -383,6 +383,26 @@ async function run() {
       () => window.activeMic.readyState === "ended" && document.getElementById("call").hidden,
     );
     await click(a, "离开通话");
+    await a.click("#myAvatar");
+    await click(a, "退出其他登录");
+    await click(a, "确认退出其他登录");
+    await a.waitForSelector("#modal", { state: "hidden" });
+    await a.click("#myAvatar");
+    await click(a, "修改密码");
+    await a.getByPlaceholder("当前密码").fill("browser-test-only");
+    await a.getByPlaceholder("新密码（8 到 128 个字符）").fill("browser-updated");
+    const repeat = a.getByPlaceholder("再次输入新密码");
+    await repeat.fill("mismatch");
+    await click(a, "修改并重新登录");
+    await a.getByText("两次输入的新密码不一致").waitFor();
+    await repeat.fill("browser-updated");
+    await click(a, "修改并重新登录");
+    await a.waitForSelector("#auth");
+    assert.equal(await a.evaluate(() => sessionStorage.getItem("4dm")), null);
+    await a.fill("#username", "雾岛");
+    await a.fill("#password", "browser-updated");
+    await a.click("#submitAuth");
+    await a.waitForSelector("#shell");
     await a.click("#logout");
     await a.waitForSelector("#auth");
     assert.equal(await a.evaluate(() => sessionStorage.getItem("4dm-drafts")), null);

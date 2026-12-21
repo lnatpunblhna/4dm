@@ -1,6 +1,6 @@
 // All operations run against the community captured when the dialog opened.
 // Server-side role checks remain authoritative if membership changes mid-edit.
-export function community({ el, row, action, textBtn, api, modal, close, notice, refreshNav, personAction }) {
+export function community({ el, row, action, textBtn, api, modal, close, notice, refreshNav, personAction, reset }) {
   const permissions = [
     "发言和编辑",
     "上传附件",
@@ -186,7 +186,36 @@ export function community({ el, row, action, textBtn, api, modal, close, notice,
       user: person.id,
     });
   }
-  function avatar(me) {
+  function changePassword() {
+    function field(label, autocomplete) {
+      const input = el("input");
+      input.type = "password";
+      input.required = true;
+      input.placeholder = label;
+      input.setAttribute("aria-label", label);
+      input.autocomplete = autocomplete;
+      return input;
+    }
+    const current = field("当前密码", "current-password");
+    const next = field("新密码（8 到 128 个字符）", "new-password");
+    const repeat = field("再次输入新密码", "new-password");
+    const submit = el("button", "primary", "修改并重新登录");
+    const form = el("form", "", current, next, repeat, submit);
+    form.onsubmit = action(async (event) => {
+      event.preventDefault();
+      if (next.value !== repeat.value) throw Error("两次输入的新密码不一致");
+      submit.disabled = true;
+      try {
+        await api("change_password", { password: current.value, new_password: next.value });
+        reset();
+      } finally {
+        submit.disabled = false;
+      }
+    });
+    modal("修改密码", el("p", "", "修改后所有登录将失效，当前通话和草稿也会清除。"), form);
+    current.focus();
+  }
+  function avatar(me, controls) {
     const choose = el("input"),
       canvas = el("canvas");
     choose.type = "file";
@@ -226,12 +255,20 @@ export function community({ el, row, action, textBtn, api, modal, close, notice,
       }
     });
     modal(
-      "更换头像",
+      "我的账号",
       el("p", "", "PNG 或 JPEG，最大 8 MiB。将居中裁剪为正方形。"),
       choose,
       canvas,
       save,
       ...(me.avatar ? [textBtn("恢复默认头像", () => upload(null))] : []),
+      ...(controls
+        ? [
+            row("修改密码", "lock", changePassword),
+            row("退出其他登录", "exit", () =>
+              confirm("退出其他登录", "仅保留当前登录，其他登录的通话也会结束。", "logout_others", {}),
+            ),
+          ]
+        : []),
     );
   }
   return { manage, member, unfriend, avatar };

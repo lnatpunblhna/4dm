@@ -1,3 +1,5 @@
+mod backup;
+
 use std::{
     env, io,
     net::TcpListener,
@@ -20,6 +22,7 @@ fn main() -> io::Result<()> {
     let mut origin = None;
     let mut ice = None;
     let mut db = None;
+    let mut backup = None;
     let mut registration = true;
     let (mut cert, mut key) = (None, None);
     let mut args = env::args().skip(1);
@@ -27,9 +30,18 @@ fn main() -> io::Result<()> {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "4dm-server [IP:PORT] [--web IP:PORT [--web-origin https://HOST] [--web-ice FILE]] [--db FILE] [--no-register] [--tls-cert chain.pem --tls-key key.pem]  (default 127.0.0.1:47830, 4dm.sqlite3)"
+                    "4dm-server [IP:PORT] [--web IP:PORT [--web-origin https://HOST] [--web-ice FILE]] [--db FILE] [--no-register] [--tls-cert chain.pem --tls-key key.pem]  (default 127.0.0.1:47830, 4dm.sqlite3)\n4dm-server --db FILE --backup-to NEW_FILE\n4dm-server --version"
                 );
                 return Ok(());
+            }
+            "--version" | "-V" => {
+                println!("4dm-server {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--backup-to" if backup.is_none() => {
+                backup = Some(PathBuf::from(
+                    args.next().ok_or(io::ErrorKind::InvalidInput)?,
+                ));
             }
             "--no-register" => registration = false,
             "--web" => web = Some(args.next().ok_or(io::ErrorKind::InvalidInput)?),
@@ -61,6 +73,30 @@ fn main() -> io::Result<()> {
                 ));
             }
         }
+    }
+    if let Some(destination) = backup {
+        if addr.is_some()
+            || web.is_some()
+            || origin.is_some()
+            || ice.is_some()
+            || cert.is_some()
+            || key.is_some()
+            || !registration
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Use --backup-to only with --db",
+            ));
+        }
+        let source = db.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--backup-to requires --db FILE",
+            )
+        })?;
+        backup::create(&source, &destination)?;
+        println!("Verified backup written to {}", destination.display());
+        return Ok(());
     }
     let listener = TcpListener::bind(addr.as_deref().unwrap_or("127.0.0.1:47830"))?;
     let db = match db {

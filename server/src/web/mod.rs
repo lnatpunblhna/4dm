@@ -264,19 +264,27 @@ impl Web {
                 return reject(S::BAD_REQUEST);
             };
             let _auth = match op {
-                "login" | "register" => match auth.try_acquire() {
-                    Ok(p) => Some(p),
-                    Err(_) => return reject(S::TOO_MANY_REQUESTS),
-                },
+                "change_password" | "login" | "register" => {
+                    if op == "change_password" {
+                        let Some(token) = token else {
+                            return reject(S::UNAUTHORIZED);
+                        };
+                        q["token"] = token.into();
+                    }
+                    match auth.try_acquire() {
+                        Ok(p) => Some(p),
+                        Err(_) => return reject(S::TOO_MANY_REQUESTS),
+                    }
+                }
                 "hello" => None,
-                "logout" | "servers" | "channels" | "members" | "create_server" | "join_server"
-                | "create_channel" | "add_friend" | "accept_friend" | "remove_friend"
-                | "friends" | "avatars" | "messages" | "inbox" | "send" | "download"
-                | "edit_message" | "delete_message" | "mark_read" | "set_pin" | "set_bookmark"
-                | "save_group" | "assign_group" | "delete_group" | "set_avatar"
-                | "rotate_invite" | "kick" | "set_role" | "leave_server" | "delete_channel"
-                | "web_decline" | "set_reaction" | "web_join" | "web_signal" | "web_poll"
-                | "web_leave" => {
+                "logout" | "logout_others" | "servers" | "channels" | "members"
+                | "create_server" | "join_server" | "create_channel" | "add_friend"
+                | "accept_friend" | "remove_friend" | "friends" | "avatars" | "messages"
+                | "inbox" | "send" | "download" | "edit_message" | "delete_message"
+                | "mark_read" | "set_pin" | "set_bookmark" | "save_group" | "assign_group"
+                | "delete_group" | "set_avatar" | "rotate_invite" | "kick" | "set_role"
+                | "leave_server" | "delete_channel" | "web_decline" | "set_reaction"
+                | "web_join" | "web_signal" | "web_poll" | "web_leave" => {
                     let Some(token) = token else {
                         return reject(S::UNAUTHORIZED);
                     };

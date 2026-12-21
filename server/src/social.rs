@@ -72,6 +72,30 @@ fn invite() -> String {
     Uuid::new_v4().simple().to_string()
 }
 
+fn password_field<'a>(q: &'a Value, key: &str) -> Result<&'a str> {
+    let password = field(q, key)?;
+    if !(8..=128).contains(&password.chars().count()) || password.trim().is_empty() {
+        return Err(Client("密码长度应为 8 到 128 个字符"));
+    }
+    Ok(password)
+}
+
+fn hash_password(password: &str) -> Result<String> {
+    let salt = SaltString::encode_b64(Uuid::new_v4().as_bytes())
+        .map_err(|_| Client("账号服务暂不可用"))?;
+    Ok(Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|_| Client("账号服务暂不可用"))?
+        .to_string())
+}
+
+fn verify_password(password: &str, hash: &str) -> Result<()> {
+    let parsed = PasswordHash::new(hash).map_err(|_| Client("账号服务暂不可用"))?;
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .map_err(|_| Client("用户名或密码错误"))
+}
+
 pub struct Social {
     pub(crate) registration: bool,
     pub(crate) calls: crate::api::Calls,
@@ -128,7 +152,7 @@ impl Social {
         if op == "hello" {
             return Ok(
                 json!({"version":env!("CARGO_PKG_VERSION"),"registration":self.registration,"message_tools":true,
-                "message_collections":true,"reactions":REACTIONS,"direct_calls":true,"profiles":true,"role_groups":true,"inbox":true,"threads":true,"send_receipts":true}),
+                "message_collections":true,"reactions":REACTIONS,"direct_calls":true,"profiles":true,"role_groups":true,"inbox":true,"threads":true,"send_receipts":true,"account_controls":true}),
             );
         }
         if op == "register" && !self.registration {
@@ -138,6 +162,9 @@ impl Social {
             return self.authenticate(q, op == "register");
         }
         let key = digest(field(q, "token")?);
+        if op == "change_password" {
+            return self.change_password(q, &key);
+        }
         let mut db = self.db.lock().map_err(|_| Client("服务暂不可用"))?;
         let tx = db.transaction()?;
         let me: Id = tx
@@ -192,6 +219,13 @@ impl Social {
                     "avatar":r.get::<_,String>(1)?,"pixels":STANDARD.encode(r.get::<_,Vec<u8>>(2)?)}))
                     },
                 )?
+            }
+            "logout_others" => {
+                let count = tx.execute(
+                    "DELETE FROM sessions WHERE user=? AND digest<>?",
+                    params![me, key],
+                )?;
+                json!({"revoked":count})
             }
             "logout" => {
                 tx.execute("DELETE FROM sessions WHERE digest=?", [&key])?;
@@ -263,6 +297,13 @@ impl Social {
         {
             self.live.notify(history);
         }
+        if op == "logout_others" {
+            self.activity
+                .lock()
+                .unwrap()
+                .retain(|k, (id, _)| *id != me || k == &key);
+            self.calls.revoke(op, q, me, &key);
+        }
         for uid in revoked {
             self.calls
                 .revoke("kick", &json!({"server":q["server"],"user":uid}), me, &key);
@@ -275,12 +316,46 @@ impl Social {
         }
         Ok(out)
     }
+    fn change_password(&self, q: &Value, key: &[u8]) -> Result<Value> {
+        let current = password_field(q, "password")?;
+        let new = password_field(q, "new_password")?;
+        if current == new {
+            return Err(Client("新密码不能与当前密码相同"));
+        }
+        // Serialize with login, but release the DB during both Argon2 operations.
+        let _guard = self.auth.lock().map_err(|_| Client("登录服务暂不可用"))?;
+        let expired = || Client("登录已过期，请重新登录");
+        let (me, hash): (Id, String) = self
+            .db
+            .lock()
+            .map_err(|_| Client("服务暂不可用"))?
+            .query_row(
+                "SELECT id,password_hash FROM users JOIN sessions ON user=id
+                        WHERE digest=? AND expires>unixepoch()",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(expired)?;
+        verify_password(current, &hash)?;
+        let replacement = hash_password(new)?;
+        let mut db = self.db.lock().map_err(|_| Client("服务暂不可用"))?;
+        let tx = db.transaction()?;
+        // A logout may have completed while the password was being hashed.
+        if tx.execute("UPDATE users SET password_hash=? WHERE id=? AND password_hash=?
+                       AND id IN (SELECT user FROM sessions WHERE digest=? AND expires>unixepoch())",
+                       params![replacement,me,hash,key])? != 1 {
+            return Err(expired());
+        }
+        tx.execute("DELETE FROM sessions WHERE user=?", [me])?;
+        tx.commit()?;
+        self.activity.lock().unwrap().retain(|_, (id, _)| *id != me);
+        self.calls.revoke("change_password", q, me, key);
+        Ok(json!({"ok":true}))
+    }
     fn authenticate(&self, q: &Value, register: bool) -> Result<Value> {
         let username = label(q, "name", 24)?;
-        let password = field(q, "password")?;
-        if !(8..=128).contains(&password.chars().count()) || password.trim().is_empty() {
-            return Err(Client("密码长度应为 8 到 128 个字符"));
-        }
+        let password = password_field(q, "password")?;
         let _guard = self.auth.lock().map_err(|_| Client("登录服务暂不可用"))?;
         let existing: Option<(Id, String, String)> = self
             .db
@@ -292,26 +367,14 @@ impl Social {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let hasher = Argon2::default();
-        let hash_error = Client("账号服务暂不可用");
         let new_hash = if register {
             if existing.is_some() {
                 return Err(Client("用户名已被使用"));
             }
-            let salt = SaltString::encode_b64(Uuid::new_v4().as_bytes())
-                .map_err(|_| Client("账号服务暂不可用"))?;
-            Some(
-                hasher
-                    .hash_password(password.as_bytes(), &salt)
-                    .map_err(|_| hash_error)?
-                    .to_string(),
-            )
+            Some(hash_password(password)?)
         } else {
             let (_, _, hash) = existing.as_ref().ok_or(Client("用户名或密码错误"))?;
-            let parsed = PasswordHash::new(hash).map_err(|_| hash_error)?;
-            hasher
-                .verify_password(password.as_bytes(), &parsed)
-                .map_err(|_| Client("用户名或密码错误"))?;
+            verify_password(password, hash)?;
             None
         };
         let mut db = self.db.lock().map_err(|_| Client("服务暂不可用"))?;

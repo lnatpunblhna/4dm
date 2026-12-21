@@ -233,6 +233,8 @@ impl Calls {
                 {
                     return false;
                 }
+                "change_password" => channel.retain(|id, _| id != me),
+                "logout_others" => channel.retain(|id, peer| id != me || peer.login_digest == key),
                 "logout" => channel.retain(|_, peer| peer.login_digest != key),
                 _ => (),
             }

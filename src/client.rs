@@ -150,7 +150,7 @@ impl Client {
             _ if self.secure() => format!("TLS 连接失败，请检查地址、证书和服务端 ({e})"),
             io::ErrorKind::InvalidInput => "请使用 IP:端口 或 域名:端口 格式".to_owned(),
             io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
-                "服务端版本不兼容，请使用 4dm 0.8".to_owned()
+                "服务端版本不兼容，请使用 4dm 1.0".to_owned()
             }
             _ => format!("连接失败，请检查服务端与网络 ({})", e.kind()),
         })?;
