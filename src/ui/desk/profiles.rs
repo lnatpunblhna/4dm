@@ -4,15 +4,15 @@ use std::io::Read;
 
 pub(super) type Portraits = BTreeMap<Id, (String, Picture)>;
 
-pub(super) fn load(
+pub(super) fn load<'a>(
     client: &Client,
     mut images: Portraits,
-    people: impl Iterator<Item = V>,
+    people: impl Iterator<Item = &'a V>,
 ) -> Result<Portraits, String> {
     let mut keep = BTreeSet::new();
     let mut fetch = BTreeSet::new();
     for person in people {
-        let uid = id(&person);
+        let uid = id(person);
         if let Some(rev) = person["avatar"].as_str() {
             keep.insert(uid);
             if !images.get(&uid).is_some_and(|(old, _)| old == rev) {
@@ -27,7 +27,7 @@ pub(super) fn load(
             if !ids.contains(&uid) {
                 continue;
             }
-            if let Ok(bytes) = STANDARD.decode(st(&p, "pixels"))
+            if let Ok(bytes) = STANDARD.decode(p["pixels"].as_str().unwrap_or_default())
                 && bytes.len() == 96 * 96 * 4
                 && let Some(img) = image::RgbaImage::from_raw(96, 96, bytes)
             {
@@ -104,7 +104,11 @@ impl Desk {
                 .spawn(async move { prepare(path) })
                 .await;
             let _ = weak.update(cx, |s, cx| {
-                if s.rev != rev || s.modal != Some(Dialog::Settings) || s.busy {
+                if s.rev != rev
+                    || s.modal != Some(Dialog::Settings)
+                    || s.section != Section::Account
+                    || s.busy
+                {
                     return;
                 }
                 match result {

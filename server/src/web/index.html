@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <meta name="theme-color" content="#edeffa" />
+    <title>4dm · 社区</title>
+    <link rel="icon" href="/logo.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <section id="gate">
+      <div class="welcome">
+        <div class="beacon" aria-hidden="true"></div>
+        <div class="brand"><img src="/logo.svg" alt="" />4dm</div>
+        <h1>好久不见，<br />进来聊聊。</h1>
+        <p>从一条消息，到一场深夜长谈。</p>
+        <div class="station">
+          <span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+          <span>湖畔电台</span><time id="clock"></time>
+          <button type="button" id="motion"></button>
+        </div>
+      </div>
+      <form id="auth">
+        <button type="button" id="gateTheme"></button>
+        <h2 id="authTitle">登录社区</h2>
+        <div class="endpoint"><span id="host"></span></div>
+        <label for="username">用户名</label>
+        <div class="input-wrap">
+          <input required maxlength="24" autocomplete="username" id="username" placeholder="你的名字" />
+        </div>
+        <label for="password">密码</label>
+        <div class="input-wrap">
+          <input
+            required
+            type="password"
+            autocomplete="current-password"
+            id="password"
+            placeholder="至少 8 个字符"
+          />
+          <button type="button" id="reveal"></button>
+        </div>
+        <div id="authError" role="alert"></div>
+        <button class="primary" id="submitAuth"><span>登录</span></button>
+        <button type="button" class="link" id="switchAuth">没有账号？创建账号</button>
+      </form>
+    </section>
+    <div id="shell" hidden>
+      <button id="shade" aria-label="收起侧栏"></button>
+      <aside>
+        <nav>
+          <button id="home" title="收件箱"><img src="/logo.svg" alt="4dm" /></button>
+          <div id="servers"></div>
+          <button id="add" title="添加社区"></button>
+        </nav>
+        <div id="side">
+          <header>
+            <strong id="sideTitle"></strong><button id="manage" title="社区设置"></button
+            ><button id="invite" title="邀请好友"></button>
+          </header>
+          <div id="channels"></div>
+          <footer id="profile">
+            <button id="myAvatar" title="更换头像"></button>
+            <div class="stretch"><strong id="myName"></strong><small id="status">在线</small></div>
+            <button id="logout" title="退出登录"></button>
+          </footer>
+        </div>
+      </aside>
+      <main>
+        <header>
+          <button id="menu" title="打开菜单"></button>
+          <div id="title"></div>
+          <button id="search" title="全局搜索"></button><button id="theme"></button
+          ><button id="people" title="成员列表"></button>
+        </header>
+        <div id="incoming" aria-live="polite"></div>
+        <div id="voice"></div>
+        <div id="call" hidden>
+          <div id="videos"></div>
+          <div id="controls"></div>
+        </div>
+        <div id="filters" hidden>
+          <div id="inboxCover"></div>
+          <form id="find">
+            <input
+              id="query"
+              maxlength="128"
+              placeholder="搜索消息、成员、社区或文件名"
+              type="search"
+            /><button class="primary">搜索</button>
+          </form>
+          <div id="tabs"></div>
+        </div>
+        <div id="context" hidden></div>
+        <section id="feed" tabindex="0" aria-label="消息列表"></section>
+        <form id="composer" hidden>
+          <button id="jump" type="button" hidden>回到底部</button>
+          <div id="extras"></div>
+          <div id="box">
+            <input type="file" id="file" hidden /><button id="attach" type="button" title="上传附件"></button>
+            <textarea aria-label="消息" id="draft" rows="1" maxlength="8192"></textarea>
+            <button id="smile" type="button" title="表情"></button
+            ><button id="send" class="primary" title="发送"></button>
+          </div>
+        </form>
+      </main>
+      <section id="members"></section>
+    </div>
+    <dialog id="modal">
+      <header><strong></strong><button title="关闭"></button></header>
+      <div id="panel"></div>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

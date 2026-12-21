@@ -2,6 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 struct Results {
+    thread: Option<Id>,
     collection: Option<Collection>,
     query: String,
     pages: Vec<Id>,
@@ -14,11 +15,14 @@ pub(super) struct History {
     pub query: String,
     pub collection: Option<Collection>,
     pub focus: Option<Id>,
+    pub thread: Option<Id>,
+    pub from_inbox: bool,
+    pub unread_hit: Option<Id>,
     results: Option<Results>,
     pub resume: Option<Id>,
     pub reply: Option<V>,
     pub follow: bool,
-    pub drafts: BTreeMap<(Id, Id), String>,
+    drafts: BTreeMap<(Id, Id, Option<Id>), String>,
 }
 
 impl History {
@@ -44,6 +48,9 @@ impl History {
         if !self.query.is_empty() {
             req["query"] = json!(self.query);
         }
+        if let Some(mid) = self.thread {
+            req["thread"] = json!(mid);
+        }
         if let Some(mid) = self.focus {
             req["around"] = json!(mid);
         }
@@ -51,7 +58,7 @@ impl History {
     }
 
     pub fn is_live(&self, pages: &[Id]) -> bool {
-        !self.filtered() && self.focus.is_none() && pages.is_empty()
+        !self.filtered() && self.thread.is_none() && self.focus.is_none() && pages.is_empty()
     }
 
     pub fn before(&self, pages: &[Id], messages: &[V], at_bottom: bool) -> Option<Id> {
@@ -64,6 +71,9 @@ impl History {
     }
 
     pub fn reset_view(&mut self) {
+        self.thread = None;
+        self.from_inbox = false;
+        self.unread_hit = None;
         self.query.clear();
         self.collection = None;
         self.results = None;
@@ -72,8 +82,30 @@ impl History {
         self.reply = None;
     }
 
+    pub fn has_draft(&self, server: Id, target: Id, thread: Option<Id>) -> bool {
+        self.drafts.contains_key(&(server, target, thread))
+    }
+
+    fn store_draft(&mut self, data: &Data, raw: String) {
+        if data.target == 0 {
+            return;
+        }
+        let key = (data.server, data.target, self.thread);
+        if raw.trim().is_empty() {
+            self.drafts.remove(&key);
+        } else {
+            self.drafts.insert(key, raw);
+        }
+    }
+
+    pub fn take_draft(&mut self, data: &Data) -> String {
+        self.drafts
+            .remove(&(data.server, data.target, self.thread))
+            .unwrap_or_default()
+    }
+
     pub fn reconcile(&mut self, data: &Data) {
-        self.drafts.retain(|&(server, target), _| {
+        self.drafts.retain(|&(server, target, _), _| {
             if server == 0 {
                 find(&data.friends, target)["status"] == "friend"
             } else {
@@ -140,18 +172,42 @@ impl Desk {
         {
             return;
         }
-        if !m.control && !m.shift && key.key == "escape" && !self.busy {
-            if self.modal.take().is_some() {
+        if m.control
+            && !m.shift
+            && matches!(key.key.as_str(), "up" | "down")
+            && matches!(
+                self.modal,
+                Some(Dialog::Settings | Dialog::Sound | Dialog::Device(_))
+            )
+            && !self.busy
+        {
+            self.preferences(self.section.adjacent(key.key == "down"), win, cx);
+        } else if !m.control && !m.shift && key.key == "escape" && !self.busy {
+            if matches!(self.modal, Some(Dialog::Device(_))) {
+                self.modal = Some(Dialog::Sound);
+                self.error.clear();
+            } else if self.modal.take().is_some() {
                 self.error.clear();
             } else if self.history.reply.take().is_some() {
                 focus(&self.draft, win, cx);
             } else if self.history.results.is_some() {
-                self.back_to_results(cx);
+                self.back_to_results(win, cx);
+            } else if self.history.from_inbox {
+                self.open_inbox(None, win, cx);
             } else if !self.history.is_live(&self.pages) {
-                self.browse(String::new(), None, cx);
+                self.browse(String::new(), None, win, cx);
             } else {
                 return;
             }
+        } else if m.control
+            && !m.shift
+            && matches!(key.key.as_str(), "i" | "k")
+            && self.modal.is_none()
+            && self.inbox.enabled
+            && !self.busy
+            && !self.call.as_ref().is_some_and(|c| c.expanded)
+        {
+            self.open_inbox(Some(usize::from(key.key == "i")), win, cx);
         } else if m.control
             && !m.shift
             && key.key == "f"
@@ -205,38 +261,49 @@ impl Desk {
     }
 
     pub(super) fn save_draft(&mut self, cx: &App) {
-        let key = (self.data.server, self.data.target);
-        if key.1 == 0 {
-            return;
-        }
-        let raw = self.draft.read(cx).value().to_string();
-        if raw.trim().is_empty() {
-            self.history.drafts.remove(&key);
-        } else {
-            self.history.drafts.insert(key, raw);
-        }
+        self.history
+            .store_draft(&self.data, self.draft.read(cx).value().to_string());
     }
 
-    fn locate(&mut self, mid: Id, cx: &mut Context<Self>) {
+    pub(super) fn restore_draft(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.history.take_draft(&self.data);
+        self.draft.update(cx, |v, cx| v.set_value(raw, win, cx));
+    }
+
+    fn switch_thread(&mut self, thread: Option<Id>, win: &mut Window, cx: &mut Context<Self>) {
+        if self.history.thread == thread {
+            return;
+        }
+        self.save_draft(cx);
+        self.history.thread = thread;
+        self.history.reply = None;
+        self.file = None;
+        self.restore_draft(win, cx);
+    }
+
+    fn locate(&mut self, mid: Id, win: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        if self.history.filtered() || !self.pages.is_empty() {
+        if self.history.filtered() || self.history.thread.is_some() || !self.pages.is_empty() {
             self.history.results = Some(Results {
+                thread: self.history.thread,
                 collection: self.history.collection.take(),
                 query: std::mem::take(&mut self.history.query),
                 pages: std::mem::take(&mut self.pages),
                 anchor: mid,
             });
         }
+        self.switch_thread(None, win, cx);
         self.history.focus = Some(mid);
         self.refresh_view(cx);
     }
 
-    fn back_to_results(&mut self, cx: &mut Context<Self>) {
+    fn back_to_results(&mut self, win: &mut Window, cx: &mut Context<Self>) {
         if !self.busy
             && let Some(previous) = self.history.results.take()
         {
+            self.switch_thread(previous.thread, win, cx);
             self.history.collection = previous.collection;
             self.history.query = previous.query;
             self.pages = previous.pages;
@@ -250,11 +317,14 @@ impl Desk {
         &mut self,
         query: String,
         collection: Option<Collection>,
+        win: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.busy {
             return;
         }
+        self.switch_thread(None, win, cx);
+        self.history.from_inbox = false;
         self.history.collection = collection;
         self.history.query = query;
         self.history.focus = None;
@@ -262,6 +332,22 @@ impl Desk {
         self.history.resume = None;
         self.pages.clear();
         self.refresh_view(cx);
+    }
+
+    pub(super) fn open_thread(&mut self, mid: Id, win: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let from_inbox = self.history.from_inbox;
+        self.save_draft(cx);
+        self.history.reset_view();
+        self.history.from_inbox = from_inbox;
+        self.history.thread = Some(mid);
+        self.file = None;
+        self.restore_draft(win, cx);
+        self.pages.clear();
+        self.refresh_view(cx);
+        focus(&self.draft, win, cx);
     }
 
     fn refresh_view(&mut self, cx: &mut Context<Self>) {
@@ -296,18 +382,22 @@ impl Desk {
         let index = mid as usize;
         let mut buttons = row().gap(px(2.)).flex_shrink_0();
         if self.history.enabled && !self.in_call() {
-            buttons = if !self.history.filtered() {
-                buttons.child(
+            if self.history.filtered() {
+                buttons = buttons.child(
+                    tool(("locate", index), "locate", "查看上下文")
+                        .on_click(cx.listener(move |s, _, win, cx| s.locate(mid, win, cx))),
+                );
+            } else if self.data.can(perm::SEND) {
+                buttons = buttons.child(
                     tool(("reply", index), "reply", "引用回复")
                         .on_click(cx.listener(move |s, _, w, cx| s.reply_to(mid, w, cx))),
-                )
-            } else {
-                buttons.child(
-                    tool(("locate", index), "locate", "查看上下文")
-                        .on_click(cx.listener(move |s, _, _, cx| s.locate(mid, cx))),
-                )
+                );
             }
         }
+        buttons = buttons.child(
+            tool(("copy-message", index), "copy", "复制文字或文件名")
+                .on_click(cx.listener(move |s, _, _, cx| s.copy_message(mid, cx))),
+        );
         col()
             .opacity(0.32)
             .group_hover("message-row", |s| s.opacity(1.))
@@ -320,17 +410,29 @@ impl Desk {
             )
     }
 
+    fn copy_message(&mut self, mid: Id, cx: &mut Context<Self>) {
+        let m = find(&self.data.messages, mid);
+        if m.is_null() {
+            self.notify("消息已被删除");
+            cx.notify();
+            return;
+        }
+        let content = if st(m, "text").is_empty() {
+            st(m, "filename")
+        } else {
+            st(m, "text")
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(content));
+        self.notify("已复制到剪贴板");
+        cx.notify();
+    }
+
     pub(super) fn message_menu(&self, mid: Id, cx: &mut Context<Self>) -> Div {
         let m = find(&self.data.messages, mid);
         if m.is_null() {
             return col().child(text("这条消息已被删除", 14., SOFT));
         }
         let own = m["sender"] == id(&self.user);
-        let content = if st(m, "text").is_empty() {
-            st(m, "filename")
-        } else {
-            st(m, "text")
-        };
         let mut menu = col().gap(px(9.)).child(
             text(format!("{}  ·  {}", st(m, "name"), preview(m)), 14., LIGHT)
                 .truncate()
@@ -338,6 +440,12 @@ impl Desk {
         );
         if self.collections {
             menu = menu.child(self.quick_actions(m, cx));
+        }
+        if self.threads && self.history.thread != Some(mid) {
+            menu = menu.child(
+                chip("thread", "messages-square", "展开讨论串")
+                    .on_click(cx.listener(move |s, _, w, cx| s.open_thread(mid, w, cx))),
+            );
         }
         if self.history.enabled && self.data.can(perm::SEND) {
             menu = menu.child(
@@ -347,7 +455,7 @@ impl Desk {
             if self.history.filtered() {
                 menu = menu.child(
                     chip("locate-now", "locate", "查看上下文")
-                        .on_click(cx.listener(move |s, _, _, cx| s.locate(mid, cx))),
+                        .on_click(cx.listener(move |s, _, win, cx| s.locate(mid, win, cx))),
                 );
             }
             if own {
@@ -368,10 +476,8 @@ impl Desk {
                 },
             )
             .on_click(cx.listener(move |s, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
                 s.modal = None;
-                s.notify("已复制到剪贴板");
-                cx.notify();
+                s.copy_message(mid, cx);
             })),
         );
         if own || self.data.can(perm::MODERATE) {
@@ -430,12 +536,23 @@ impl Desk {
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |s, _, _, cx| s.locate(mid, cx)),
+            cx.listener(move |s, _, win, cx| s.locate(mid, win, cx)),
         )
     }
     pub(super) fn history_banner(&self, cx: &mut Context<Self>) -> Div {
         let search = !self.history.query.is_empty();
-        let caption = if let Some(filter) = self.history.collection {
+        let caption = if let Some(root) = self.history.thread {
+            let first = find(&self.data.messages, root);
+            if first.is_null() {
+                "讨论串 · 发送将回复首条消息".into()
+            } else {
+                format!(
+                    "讨论串 · 回复 {}  「{}」",
+                    st(first, "name"),
+                    preview(first)
+                )
+            }
+        } else if let Some(filter) = self.history.collection {
             if search {
                 format!("{} ·「{}」", filter.label(), self.history.query)
             } else {
@@ -450,6 +567,8 @@ impl Desk {
                 .is_some_and(|n| find(&self.data.messages, n).is_null())
         {
             "原消息已删除".into()
+        } else if self.history.from_inbox {
+            "收件箱 · 消息上下文".into()
         } else {
             "正在查看历史消息".into()
         };
@@ -459,28 +578,75 @@ impl Desk {
             .px(px(16.))
             .gap(px(9.))
             .flex_shrink_0()
+            .when(
+                self.history.from_inbox && self.history.results.is_none(),
+                |bar| {
+                    bar.child(
+                        tool("back-inbox", "inbox", "返回收件箱  Esc")
+                            .on_click(cx.listener(|s, _, w, cx| s.open_inbox(None, w, cx))),
+                    )
+                },
+            )
             .when(self.history.results.is_some(), |bar| {
                 bar.child(
                     tool("back-results", "arrow-left", "返回结果  Esc")
-                        .on_click(cx.listener(|s, _, _, cx| s.back_to_results(cx))),
+                        .on_click(cx.listener(|s, _, win, cx| s.back_to_results(win, cx))),
                 )
             })
             .child(icon(
                 self.history
                     .collection
                     .map(Collection::icon)
-                    .unwrap_or(if search { "search" } else { "locate" }),
+                    .unwrap_or(if search {
+                        "search"
+                    } else if self.history.thread.is_some() {
+                        "messages-square"
+                    } else {
+                        "locate"
+                    }),
                 16.,
                 MINT,
             ))
             .child(bold(caption, 13., MINT).flex_1().truncate())
+            .when(
+                self.history.from_inbox
+                    && self.history.focus.is_some_and(|mid| {
+                        self.history.unread_hit == Some(mid)
+                            && !find(&self.data.messages, mid).is_null()
+                    })
+                    && !self.in_call()
+                    && unread(self.data.channel()) > 0,
+                |bar| {
+                    let mid = self.history.focus.unwrap();
+                    bar.child(
+                        button("read-through")
+                            .h(px(30.))
+                            .px(px(9.))
+                            .bg(rgb(0x285446))
+                            .child(icon("check", 15., MINT))
+                            .child(text("读到这里", 13., WHITE))
+                            .tooltip(|w, c| {
+                                component::tooltip::Tooltip::new(
+                                    "将此对话中高亮消息及之前的消息标为已读",
+                                )
+                                .build(w, c)
+                            })
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                let mut req =
+                                    Data::conversation(s.data.server, s.data.target, "mark_read");
+                                req["id"] = json!(mid);
+                                s.run(req, cx);
+                            })),
+                    )
+                },
+            )
             .child(
                 button("exit-history")
                     .h(px(30.))
                     .px(px(6.))
                     .child(text("回到最新", 13., WHITE))
                     .child(icon("x", 14., LIGHT))
-                    .on_click(cx.listener(|s, _, _, cx| s.browse(String::new(), None, cx))),
+                    .on_click(cx.listener(|s, _, win, cx| s.browse(String::new(), None, win, cx))),
             )
     }
     pub(super) fn jump_to_latest(&self, count: Id, cx: &mut Context<Self>) -> Div {
@@ -492,7 +658,7 @@ impl Desk {
         row().justify_center().py(px(5.)).child(
             chip("new-messages", "arrow-down", &label)
                 .bg(rgb(0x225043))
-                .on_click(cx.listener(|s, _, _, cx| s.browse(String::new(), None, cx))),
+                .on_click(cx.listener(|s, _, win, cx| s.browse(String::new(), None, win, cx))),
         )
     }
 }
@@ -528,10 +694,38 @@ mod tests {
     }
 
     #[test]
+    fn threads_page_without_advancing_reads_and_reset_on_navigation() {
+        let data = Data {
+            server: 1,
+            target: 5,
+            ..Default::default()
+        };
+        let mut history = History {
+            thread: Some(84),
+            from_inbox: true,
+            ..Default::default()
+        };
+        assert!(!history.is_live(&[]));
+        assert_eq!(
+            history.request(&data, &[330], true),
+            json!({"op":"messages","channel":5,"thread":84,"before":330})
+        );
+        history.reset_view();
+        assert!(history.is_live(&[]));
+        assert!(!history.from_inbox);
+        assert_eq!(
+            history.request(&data, &[], true),
+            json!({"op":"messages","channel":5})
+        );
+    }
+
+    #[test]
     fn drafts_are_scoped_and_dropped_when_access_is_lost() {
         let mut history = History::default();
         for key in [(0, 7), (0, 8), (1, 7), (1, 8), (2, 9), (3, 10)] {
-            history.drafts.insert(key, format!("{key:?}"));
+            history
+                .drafts
+                .insert((key.0, key.1, None), format!("{key:?}"));
         }
         let data = Data {
             server: 1,
@@ -545,9 +739,36 @@ mod tests {
         };
         history.reconcile(&data);
         assert_eq!(history.drafts.len(), 3);
-        assert_eq!(history.drafts[&(0, 7)], "(0, 7)");
-        assert_eq!(history.drafts[&(1, 7)], "(1, 7)");
-        assert_eq!(history.drafts[&(2, 9)], "(2, 9)");
+        assert_eq!(history.drafts[&(0, 7, None)], "(0, 7)");
+        assert_eq!(history.drafts[&(1, 7, None)], "(1, 7)");
+        assert_eq!(history.drafts[&(2, 9, None)], "(2, 9)");
+    }
+
+    #[test]
+    fn thread_drafts_never_replace_the_conversation_draft() {
+        let mut history = History::default();
+        let mut data = Data {
+            server: 1,
+            target: 7,
+            servers: vec![json!({"id":1})],
+            channels: vec![json!({"id":7})],
+            ..Default::default()
+        };
+        history.store_draft(&data, "频道".into());
+        history.thread = Some(42);
+        assert_eq!(history.take_draft(&data), "");
+        history.store_draft(&data, "讨论串 A".into());
+        history.thread = Some(43);
+        history.store_draft(&data, "讨论串 B".into());
+        history.reconcile(&data);
+        history.reset_view();
+        assert_eq!(history.take_draft(&data), "频道");
+        history.thread = Some(42);
+        assert_eq!(history.take_draft(&data), "讨论串 A");
+        assert_eq!(history.take_draft(&data), "");
+        data.channels.clear();
+        history.reconcile(&data);
+        assert!(history.drafts.is_empty());
     }
 
     #[test]

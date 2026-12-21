@@ -2,7 +2,14 @@ mod audio;
 mod chat;
 mod collections;
 mod groups;
+mod inbox;
+mod motion;
+mod preferences;
+use preferences::Section;
 mod profiles;
+mod station;
+mod studio;
+use station::{Station, entrance};
 mod updates;
 use chat::{History, unread, unread_badge};
 use collections::Collection;
@@ -26,8 +33,15 @@ fn st(x: &V, k: &str) -> String {
 fn find(items: &[V], n: Id) -> &V {
     items.iter().find(|x| id(x) == n).unwrap_or(&V::Null)
 }
-fn list(reply: V) -> Vec<V> {
-    reply["items"].as_array().cloned().unwrap_or_default()
+fn take_list(reply: &mut V, field: &str) -> Vec<V> {
+    reply
+        .get_mut(field)
+        .and_then(V::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default()
+}
+fn list(mut reply: V) -> Vec<V> {
+    take_list(&mut reply, "items")
 }
 fn value(v: &Entity<InputState>, cx: &App) -> String {
     v.read(cx).value().trim().to_string()
@@ -56,6 +70,7 @@ enum Dialog {
     Settings,
     Emoji,
     Search,
+    Inbox,
     Message(Id),
     Edit(Id),
     Sharing,
@@ -98,8 +113,8 @@ impl Data {
             let _ = c.rpc(req);
         }
         let servers = list(c.rpc(json!({"op":"servers"}))?);
-        let contacts = c.rpc(json!({"op":"friends"}))?;
-        let friends = list(contacts.clone());
+        let mut contacts = c.rpc(json!({"op":"friends"}))?;
+        let friends = take_list(&mut contacts, "items");
         let (mut channels, mut members) = (vec![], vec![]);
         if server > 0 && find(&servers, server).is_null() {
             server = 0;
@@ -107,8 +122,8 @@ impl Data {
         }
         if server > 0 {
             channels = list(c.rpc(json!({"op":"channels","server":server}))?);
-            let roster = c.rpc(json!({"op":"members","server":server}))?;
-            groups = roster["groups"].as_array().cloned().unwrap_or_default();
+            let mut roster = c.rpc(json!({"op":"members","server":server}))?;
+            groups = take_list(&mut roster, "groups");
             members = list(roster);
             if target == 0 || find(&channels, target).is_null() {
                 target = channels.first().map(id).unwrap_or_default();
@@ -132,8 +147,7 @@ impl Data {
             friends
                 .iter()
                 .chain(&members)
-                .chain(std::iter::once(&contacts["me"]))
-                .cloned(),
+                .chain(std::iter::once(&contacts["me"])),
         )?;
         Ok(Self {
             portraits,
@@ -194,9 +208,16 @@ pub struct Desk {
     shortcuts: FocusHandle,
     file: Option<PathBuf>,
     avatars: [Picture; 4],
+    station: Station,
+    motion: motion::Motion,
+    section: Section,
+    incoming_message: Option<Id>,
     scroll: ScrollHandle,
     pages: Vec<Id>,
     history: History,
+    inbox: inbox::Inbox,
+    threads: bool,
+    send_receipts: bool,
     collections: bool,
     profiles: bool,
     group_mask: i64,
@@ -246,13 +267,22 @@ impl Desk {
             .into_iter()
             .enumerate()
         {
-            cx.subscribe_in(entity, win, move |s, _, event, win, cx| {
+            let mut has_text = false;
+            cx.subscribe_in(entity, win, move |s, input, event, win, cx| {
+                if i == 4 && matches!(event, InputEvent::Change) {
+                    // Only redraw the message list when send availability changes.
+                    let ready = !input.read(cx).value().trim().is_empty();
+                    if ready != has_text {
+                        has_text = ready;
+                        cx.notify();
+                    }
+                }
                 if matches!(event, InputEvent::PressEnter { .. }) && !s.busy {
                     match i {
                         0 if s.page == Page::Address => s.authenticate(cx),
                         1 if s.page != Page::Home => focus(&s.password, win, cx),
                         2 if matches!(s.page, Page::Login | Page::Register) => s.authenticate(cx),
-                        3 if s.modal.is_some() => s.submit(cx),
+                        3 if s.modal.is_some() => s.submit(win, cx),
                         4 if s.modal.is_none() && s.page == Page::Home => s.send(win, cx),
                         _ => (),
                     }
@@ -303,6 +333,10 @@ impl Desk {
         });
         let mut s = Self {
             page: Page::Address,
+            station: Station::new(),
+            motion: motion::Motion::default(),
+            section: Section::Account,
+            incoming_message: None,
             client: Client::default(),
             user: V::Null,
             data: Data::default(),
@@ -317,6 +351,9 @@ impl Desk {
             scroll: ScrollHandle::new(),
             pages: vec![],
             history: History::default(),
+            inbox: inbox::Inbox::default(),
+            threads: false,
+            send_receipts: false,
             collections: false,
             profiles: false,
             group_mask: perm::MEMBER,
@@ -356,6 +393,9 @@ impl Desk {
         self.info_at = Instant::now();
     }
     fn tick(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if self.audio.studio.preview.is_some() {
+            cx.notify();
+        }
         self.poll_update(cx);
         for img in self.retired.drain(..) {
             let _ = win.drop_image(img);
@@ -455,6 +495,19 @@ impl Desk {
                         let scroll = changed
                             || s.history.follow
                             || (s.at_bottom() && s.data.messages != snapshot.messages);
+                        let previous = s.data.messages.last().map(id);
+                        let newest = snapshot.messages.last().map(id);
+                        if changed || previous != newest {
+                            // Only animate an append at the live edge, never a history page.
+                            s.incoming_message = newest.filter(|&mid| {
+                                scroll
+                                    && !changed
+                                    && s.pages.is_empty()
+                                    && !s.history.filtered()
+                                    && s.history.focus.is_none()
+                                    && previous.map_or(!s.history.follow, |last| mid > last)
+                            });
+                        }
                         s.history.follow = false;
                         if changed {
                             s.history.reset_view();
@@ -464,6 +517,13 @@ impl Desk {
                             s.modal = None;
                         }
                         s.history.reconcile(&snapshot);
+                        if s.modal == Some(Dialog::Inbox)
+                            && !s.busy
+                            && s.inbox.needs_refresh(&s.data, &snapshot)
+                        {
+                            s.fetch_inbox(cx);
+                        }
+                        s.inbox.reconcile(&snapshot);
                         s.install_data(snapshot);
                         if scroll
                             && let Some(mid) = s.history.resume.take().or(s.history.focus)
@@ -529,6 +589,12 @@ impl Desk {
         .detach();
     }
     fn success(&mut self, op: &str, v: V, cx: &mut Context<Self>) {
+        if op == "inbox" {
+            if self.modal == Some(Dialog::Inbox) {
+                self.inbox.install(v);
+            }
+            return;
+        }
         self.modal = None;
         self.error.clear();
         self.clear_inputs = matches!(
@@ -548,13 +614,20 @@ impl Desk {
             if matches!(op, "create_server" | "join_server" | "create_channel") {
                 self.save_draft(cx);
             }
+            let thread = self.history.thread.filter(|_| op == "send");
+            let from_inbox = self.history.from_inbox && thread.is_some();
             self.history.reset_view();
+            self.history.thread = thread;
+            self.history.from_inbox = from_inbox;
             self.file = None;
             self.pages.clear();
         }
         match op {
             "hello" => {
                 self.history.enabled = v["message_tools"] == true;
+                self.inbox.enabled = v["inbox"] == true;
+                self.threads = v["threads"] == true;
+                self.send_receipts = v["send_receipts"] == true;
                 self.collections = v["message_collections"] == true;
                 self.profiles = v["profiles"] == true;
                 self.registration = v["registration"] != false;
@@ -616,11 +689,13 @@ impl Desk {
             "set_avatar" => self.notify("头像已更新"),
             "rtc_decline" => self.notify("已拒绝来电"),
             "edit_message" => self.notify("消息已更新"),
+            "mark_read" => {
+                self.history.unread_hit = None;
+                self.notify("已将此对话读到这里");
+            }
             "send" => {
                 self.history.follow = true;
-                self.history
-                    .drafts
-                    .remove(&(self.data.server, self.data.target));
+                self.history.take_draft(&self.data);
                 self.file = None;
                 self.scroll.scroll_to_bottom();
             }
@@ -659,6 +734,7 @@ impl Desk {
         self.clear_inputs = true;
         self.pages.clear();
         self.history.clear_session();
+        self.inbox.reset();
         self.client.token.clear();
         self.user = V::Null;
         self.page = Page::Login;
@@ -676,7 +752,11 @@ impl Desk {
         if self.busy {
             return;
         }
+        if d == Dialog::Settings {
+            self.section = Section::Account;
+        }
         if matches!(d, Dialog::Sound | Dialog::Device(_)) {
+            self.section = Section::Audio;
             self.scan_audio(cx);
         }
         if let Dialog::Volume(peer) = d {
@@ -712,40 +792,58 @@ impl Desk {
         cx.notify();
     }
     fn select(&mut self, server: Id, target: Id, win: &mut Window, cx: &mut Context<Self>) {
+        if target != 0
+            && target == self.data.target
+            && server == self.data.server
+            && self.modal.is_none()
+            && self.history.is_live(&self.pages)
+        {
+            focus(&self.draft, win, cx);
+            return;
+        }
+        self.select_at(server, target, None, win, cx);
+    }
+    fn select_at(
+        &mut self,
+        server: Id,
+        target: Id,
+        hit: Option<Id>,
+        win: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
         self.save_draft(cx);
         self.history.reset_view();
+        self.history.focus = hit;
+        self.history.from_inbox = hit.is_some();
         self.history.follow = true;
         self.rev += 1;
         self.pages.clear();
         self.error.clear();
         self.modal = None;
         self.file = None;
-        let raw = self
-            .history
-            .drafts
-            .remove(&(server, target))
-            .unwrap_or_default();
-        self.draft.update(cx, |v, cx| v.set_value(raw, win, cx));
         if server != self.data.server {
             self.data.channels.clear();
             self.data.members.clear();
             self.data.groups.clear();
         }
         self.data.messages.clear();
+        self.incoming_message = None;
         self.data.server = server;
         self.data.target = target;
+        self.restore_draft(win, cx);
         if target > 0 {
             focus(&self.draft, win, cx);
         }
         self.sync(cx);
         cx.notify();
     }
-    fn submit(&mut self, cx: &mut Context<Self>) {
+    fn submit(&mut self, win: &mut Window, cx: &mut Context<Self>) {
         let a = value(&self.arg, cx);
         let cmd = match self.modal {
+            Some(Dialog::Inbox) => return self.search_inbox(None, cx),
             Some(Dialog::Group(g)) => {
                 json!({"op":"save_group","id":g,"name":a,"permissions":self.group_mask,"server":self.data.server})
             }
@@ -767,7 +865,7 @@ impl Desk {
                     self.error = "搜索内容最长 128 个字符".into();
                     return;
                 }
-                self.browse(a, self.history.collection, cx);
+                self.browse(a, self.history.collection, win, cx);
                 return;
             }
             Some(Dialog::Confirm(op, n)) => {
@@ -787,15 +885,18 @@ impl Desk {
         }
         let raw = value(&self.draft, cx);
         if raw == "/help" {
-            self.open(Dialog::Settings, win, cx);
+            self.preferences(Section::Plugins, win, cx);
             return;
         }
         if raw.is_empty() && self.file.is_none() {
             return;
         }
         let mut req = Data::conversation(self.data.server, self.data.target, "send");
-        if let Some(parent) = &self.history.reply {
-            req["reply_to"] = json!(id(parent));
+        if self.send_receipts {
+            req["nonce"] = json!(uuid::Uuid::new_v4().simple().to_string());
+        }
+        if let Some(parent) = self.history.reply.as_ref().map(id).or(self.history.thread) {
+            req["reply_to"] = json!(parent);
         }
         match self.plugins.expand(&raw) {
             Ok(msg) => req["text"] = json!(msg),
@@ -816,7 +917,7 @@ fn chip(tag: impl Into<ElementId>, glyph: &str, label: &str) -> Stateful<Div> {
         .child(bold(label.to_owned(), 13., WHITE))
 }
 fn tool(tag: impl Into<ElementId>, glyph: &str, hint: &'static str) -> Stateful<Div> {
-    button(tag)
+    quiet_button(tag)
         .size(px(30.))
         .child(icon(glyph, 17., LIGHT))
         .tooltip(move |w, c| component::tooltip::Tooltip::new(hint).build(w, c))
@@ -857,7 +958,7 @@ impl Desk {
         .rounded_full()
         .flex_shrink_0()
     }
-    fn signin(&self, cx: &mut Context<Self>) -> Div {
+    fn signin(&self, size: Size<Pixels>, cx: &mut Context<Self>) -> Div {
         let is_addr = self.page == Page::Address;
         let register = self.page == Page::Register;
         let (title, label, ico) = match self.page {
@@ -872,9 +973,9 @@ impl Desk {
                 row()
                     .size(px(50.))
                     .rounded(px(15.))
-                    .bg(rgb(0x203832))
+                    .bg(rgb(SELECTED))
                     .justify_center()
-                    .child(icon(ico, 25., MINT)),
+                    .child(icon(ico, 25., ACCENT)),
             )
             .child(bold(title, 29., WHITE));
         if is_addr {
@@ -897,7 +998,7 @@ impl Desk {
                     row()
                         .gap(px(9.))
                         .mb(px(7.))
-                        .child(icon("server", 17., MINT))
+                        .child(icon("server", 17., ACCENT))
                         .child(
                             text(self.client.addr.clone(), 14., LIGHT)
                                 .flex_1()
@@ -905,7 +1006,7 @@ impl Desk {
                         )
                         .child(
                             button("change")
-                                .child(text("更换服务器", 13., MINT))
+                                .child(text("更换服务器", 13., ACCENT))
                                 .on_click(cx.listener(|s, _, w, cx| {
                                     if !s.busy {
                                         s.error.clear();
@@ -964,7 +1065,7 @@ impl Desk {
                             "还没有账号？注册账号"
                         },
                         14.,
-                        MINT,
+                        ACCENT,
                     ))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if !s.busy {
@@ -984,7 +1085,8 @@ impl Desk {
         if !self.error.is_empty() {
             form = form.child(text(self.error.clone(), 13., RED));
         }
-        cover(form.child(self.update_panel(cx)))
+        self.station
+            .cover(form.child(self.update_panel(cx)), size, self.page)
     }
     fn rail(&self, cx: &mut Context<Self>) -> Div {
         let mut servers = col()
@@ -1005,7 +1107,7 @@ impl Desk {
                     .size(px(45.))
                     .rounded(px(if chosen { 13. } else { 23. }))
                     .bg(rgb(TINT[index]))
-                    .when(chosen, |s| s.border_2().border_color(rgb(MINT)))
+                    .when(chosen, |s| s.border_2().border_color(rgb(ACCENT)))
                     .child(bold(initials(&name), 17., COLORS[index]))
                     .relative()
                     .when(unread(v) > 0, |b| {
@@ -1029,7 +1131,7 @@ impl Desk {
         col()
             .w(px(76.))
             .h_full()
-            .bg(rgb(0x0e1013))
+            .bg(rgb(0x0e1124))
             .flex_shrink_0()
             .items_center()
             .py(px(17.))
@@ -1037,9 +1139,9 @@ impl Desk {
             .child(
                 button("home")
                     .size(px(45.))
-                    .bg(rgb(MINT))
+                    .bg(rgb(PRIMARY))
                     .rounded(px(14.))
-                    .child(bars(BG))
+                    .child(bars(WHITE))
                     .relative()
                     .when(direct > 0, |b| {
                         b.child(
@@ -1052,14 +1154,16 @@ impl Desk {
                     .tooltip(|w, c| component::tooltip::Tooltip::new("好友与私信").build(w, c))
                     .on_click(cx.listener(|s, _, w, cx| s.select(0, 0, w, cx))),
             )
+            .when(self.inbox.enabled, |rail| rail.child(self.inbox_button(cx)))
+            .child(self.studio_button("open-studio", cx))
             .child(div().w(px(30.)).h(px(1.)).bg(rgb(EDGE)))
             .child(
                 servers.child(
                     button("add-server")
                         .size(px(45.))
                         .rounded_full()
-                        .bg(rgb(0x1e3530))
-                        .child(icon("plus", 22., MINT))
+                        .bg(rgb(SELECTED))
+                        .child(icon("plus", 22., ACCENT))
                         .tooltip(|w, c| {
                             component::tooltip::Tooltip::new("创建或加入社区").build(w, c)
                         })
@@ -1128,21 +1232,25 @@ impl Desk {
                 for ch in d.channels.iter().filter(|c| c["kind"] == kind) {
                     let n = id(ch);
                     let selected = n == d.target;
-                    let fg = if selected { MINT } else { LIGHT };
+                    let fg = if selected { ACCENT } else { LIGHT };
                     area = area.child(
-                        button(("ch", n as usize))
+                        quiet_button(("ch", n as usize))
                             .h(px(40.))
                             .justify_start()
                             .px(px(11.))
                             .gap(px(10.))
-                            .when(selected, |s| s.bg(rgb(0x203832)))
+                            .when(selected, |s| {
+                                s.bg(rgb(SELECTED))
+                                    .border_l_2()
+                                    .border_color(rgb(ACCENT))
+                                    .pl(px(9.))
+                            })
                             .child(icon(glyph, 17., fg))
                             .child(bold(st(ch, "name"), 14., fg).truncate().flex_1())
                             .when(unread(ch) > 0, |b| b.child(unread_badge(unread(ch))))
-                            .when(
-                                !selected && self.history.drafts.contains_key(&(server, n)),
-                                |b| b.child(icon("pencil", 13., MINT)),
-                            )
+                            .when(!selected && self.history.has_draft(server, n, None), |b| {
+                                b.child(icon("pencil", 13., MINT))
+                            })
                             .on_click(cx.listener(move |s, _, w, cx| s.select(server, n, w, cx))),
                     );
                     if let Some(peers) = ch["participants"].as_array() {
@@ -1170,7 +1278,7 @@ impl Desk {
             header = header
                 .child(bold("4dm", 21., WHITE))
                 .child(fill())
-                .child(badge("个人空间", MINT, 0x203832));
+                .child(badge("个人空间", ACCENT, SELECTED));
             area = area
                 .child(
                     button("contacts")
@@ -1178,7 +1286,7 @@ impl Desk {
                         .justify_start()
                         .px(px(11.))
                         .gap(px(10.))
-                        .when(d.target == 0, |r| r.bg(rgb(0x203832)))
+                        .when(d.target == 0, |r| r.bg(rgb(SELECTED)))
                         .child(icon("users", 18., MINT))
                         .child(bold("好友", 14., WHITE))
                         .on_click(cx.listener(|s, _, w, cx| s.select(0, 0, w, cx))),
@@ -1205,10 +1313,9 @@ impl Desk {
                         .child(self.portrait(f, 27.))
                         .child(text(st(f, "name"), 14., WHITE).truncate().flex_1())
                         .when(unread(f) > 0, |b| b.child(unread_badge(unread(f))))
-                        .when(
-                            d.target != n && self.history.drafts.contains_key(&(0, n)),
-                            |b| b.child(icon("pencil", 13., MINT)),
-                        )
+                        .when(d.target != n && self.history.has_draft(0, n, None), |b| {
+                            b.child(icon("pencil", 13., MINT))
+                        })
                         .on_click(cx.listener(move |s, _, w, cx| s.select(0, n, w, cx))),
                 );
             }
@@ -1460,8 +1567,6 @@ impl Desk {
             );
         }
         let actions = row()
-            .px(px(28.))
-            .pt(px(22.))
             .gap(px(12.))
             .child(
                 solid("create-server", "创建社区", "plus")
@@ -1479,7 +1584,7 @@ impl Desk {
             .child(
                 section()
                     .px(px(28.))
-                    .child(icon("users", 20., MINT))
+                    .child(icon("users", 20., ACCENT))
                     .child(bold("好友与申请", 17., WHITE))
                     .child(fill())
                     .child(
@@ -1487,7 +1592,7 @@ impl Desk {
                             .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Friend, w, cx))),
                     ),
             )
-            .child(actions)
+            .child(self.overview(actions, cx))
             .child(people)
     }
 }
@@ -1613,6 +1718,23 @@ impl Desk {
             .overflow_y_scroll()
             .gap(px(20.))
             .p(px(23.));
+        if n > 0
+            && !self.in_call()
+            && self.pages.is_empty()
+            && d.messages.len() < 100
+            && !self.history.filtered()
+            && self.history.focus.is_none()
+            && self.history.thread.is_none()
+        {
+            let subtitle = if voice {
+                "语音频道  ·  通话与屏幕共享"
+            } else if d.server == 0 {
+                "你们的私信从这里开始。"
+            } else {
+                "这里是频道的起点。"
+            };
+            log = log.child(self.station.banner(st(channel, "name"), subtitle.into()));
+        }
         if d.messages.len() == 100 || !self.pages.is_empty() {
             let mut paging = row().gap(px(10.)).justify_center();
             if d.messages.len() == 100 {
@@ -1646,9 +1768,9 @@ impl Desk {
                     )
                     .child(
                         chip("latest", "refresh-cw", "回到最新").on_click(cx.listener(
-                            |s, _, _, cx| {
+                            |s, _, win, cx| {
                                 if !s.busy {
-                                    s.browse(String::new(), None, cx);
+                                    s.browse(String::new(), None, win, cx);
                                 }
                             },
                         )),
@@ -1656,7 +1778,8 @@ impl Desk {
             }
             log = log.child(paging);
         }
-        if d.messages.is_empty() && self.history.focus.is_some() {
+        if d.messages.is_empty() && (self.history.focus.is_some() || self.history.thread.is_some())
+        {
             log = log.child(text(
                 if self.syncing {
                     "正在定位…"
@@ -1699,7 +1822,7 @@ impl Desk {
                         row()
                             .size(px(57.))
                             .justify_center()
-                            .bg(rgb(0x203832))
+                            .bg(rgb(SELECTED))
                             .rounded_full()
                             .child(icon(
                                 if voice {
@@ -1800,28 +1923,74 @@ impl Desk {
             {
                 body = body.child(self.reaction_bar(message, cx));
             }
-            log = log.child(
-                div()
-                    .flex()
-                    .group("message-row")
-                    .flex_shrink_0()
-                    .gap(px(13.))
-                    .child(self.avatar(sender, 39.))
-                    .child(body)
-                    .when(self.history.focus == Some(mid), |r| {
-                        r.bg(rgb(0x1c3431)).rounded(px(9.)).py(px(9.))
-                    })
-                    .child(self.message_actions(mid, cx)),
-            );
+            let count = message["reply_count"].as_i64().unwrap_or_default();
+            let has_draft = self.history.has_draft(d.server, d.target, Some(mid));
+            if self.threads && self.history.thread.is_none() && (count > 0 || has_draft) {
+                let label = if has_draft {
+                    "继续编辑讨论串草稿".to_owned()
+                } else {
+                    format!("{count} 条直接回复 · 展开讨论")
+                };
+                body = body.child(
+                    row().child(
+                        button(("branch", mid as usize))
+                            .h(px(28.))
+                            .px(px(9.))
+                            .bg(rgb(SELECTED))
+                            .child(icon("messages-square", 14., MINT))
+                            .child(bold(label, 12., MINT))
+                            .on_click(cx.listener(move |s, _, w, cx| s.open_thread(mid, w, cx))),
+                    ),
+                );
+            }
+            let message_row = div()
+                .flex()
+                .group("message-row")
+                .mx(px(-8.))
+                .px(px(8.))
+                .rounded(px(9.))
+                .when(self.history.focus != Some(mid), |r| {
+                    r.hover(|r| r.bg(rgba(0x969fff12)))
+                })
+                .flex_shrink_0()
+                .gap(px(13.))
+                .child(self.avatar(sender, 39.))
+                .child(body)
+                .when(self.history.focus == Some(mid), |r| {
+                    r.bg(rgb(SELECTED)).rounded(px(9.)).py(px(9.))
+                })
+                .child(self.message_actions(mid, cx));
+            log = if self.incoming_message == Some(mid) {
+                log.child(message_row.with_animation(
+                    ("message-entry", mid as usize),
+                    entrance(),
+                    |r, t| r.relative().top(px(10. * (1. - t))).opacity(t),
+                ))
+            } else {
+                log.child(message_row)
+            };
         }
         let mut area = col().flex_1().h_full().min_w_0().child(head);
-        if self.history.filtered() || self.history.focus.is_some() {
+        if self.history.filtered() || self.history.focus.is_some() || self.history.thread.is_some()
+        {
             area = area.child(self.history_banner(cx));
         }
-        area = area.child(log);
+        area = area.child(log.with_animation(
+            (
+                if d.server == 0 {
+                    "direct-entry"
+                } else {
+                    "channel-entry"
+                },
+                n as usize,
+            ),
+            entrance(),
+            |log, t| log.relative().top(px(8. * (1. - t))).opacity(0.3 + 0.7 * t),
+        ));
         if n > 0
             && !self.history.filtered()
             && self.history.focus.is_none()
+            && self.history.thread.is_none()
             && (!self.pages.is_empty() || (!self.at_bottom() && unread(channel) > 0))
         {
             area = area.child(self.jump_to_latest(unread(channel), cx));
@@ -1862,13 +2031,17 @@ impl Desk {
                         ))),
                 );
             }
+            let ready = !self.busy
+                && (self.file.is_some() || !self.draft.read(cx).value().trim().is_empty());
             area = area.child(
                 row()
                     .h(px(54.))
                     .mx(px(20.))
                     .my(px(17.))
                     .px(px(10.))
-                    .rounded(px(14.))
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(rgb(0x464d75))
                     .bg(rgb(BUTTON))
                     .gap(px(8.))
                     .flex_shrink_0()
@@ -1889,19 +2062,26 @@ impl Desk {
                         tool("emoji", "face-slightly-smiling", "插入表情")
                             .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Emoji, w, cx))),
                     )
+                    .child(tool("commands", "puzzle", "命令与扩展").on_click(
+                        cx.listener(|s, _, w, cx| s.preferences(Section::Plugins, w, cx)),
+                    ))
                     .child(
-                        tool("commands", "puzzle", "命令与扩展")
-                            .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Settings, w, cx))),
-                    )
-                    .child(
-                        button("send")
+                        row()
+                            .id("send")
                             .size(px(36.))
-                            .bg(rgb(MINT))
-                            .child(icon("arrow-up", 20., BG))
-                            .on_click(cx.listener(|s, _, w, cx| {
-                                s.send(w, cx);
-                                cx.notify();
-                            })),
+                            .justify_center()
+                            .rounded(px(11.))
+                            .bg(rgb(if ready { PRIMARY } else { 0x393f62 }))
+                            .child(icon("arrow-up", 20., if ready { WHITE } else { SOFT }))
+                            .when(ready, |b| {
+                                b.cursor_pointer()
+                                    .hover(|b| b.bg(rgb(0x766dff)))
+                                    .active(|b| b.bg(rgb(0x5445ca)))
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        s.send(w, cx);
+                                        cx.notify();
+                                    }))
+                            }),
                     ),
             );
         }
@@ -1940,6 +2120,7 @@ impl Desk {
             Dialog::Volume(_) => ("成员音量", "", ""),
             Dialog::Settings => ("设置与扩展", "", ""),
             Dialog::Emoji => ("插入表情", "", ""),
+            Dialog::Inbox => ("收件箱", "", ""),
             Dialog::Search => (
                 match self.history.collection {
                     Some(Collection::Files) => "搜索聊天文件",
@@ -1998,15 +2179,11 @@ impl Desk {
             ),
         };
         let mut card = col()
-            .w(px(if matches!(d, Dialog::Sound | Dialog::Device(_)) {
-                530.
-            } else {
-                440.
-            }))
+            .w(px(if d == Dialog::Inbox { 736. } else { 440. }))
             .p(px(24.))
             .rounded(px(19.))
             .border_1()
-            .border_color(rgb(0x383b43))
+            .border_color(rgb(0x3d4261))
             .bg(rgb(PANEL))
             .gap(px(16.))
             .child(row().child(bold(title, 20., WHITE)).child(fill()).child(
@@ -2022,11 +2199,10 @@ impl Desk {
             card = card.child(text(hint, 14., LIGHT));
         }
         match d {
+            Dialog::Inbox => card = card.child(self.inbox_panel(cx)),
             Dialog::Group(g) => card = card.child(self.group_editor(g, cx)),
             Dialog::Groups(target) => card = card.child(self.group_list(target, cx)),
             Dialog::Sharing => card = card.child(self.share_options(cx)),
-            Dialog::Sound => card = card.child(self.audio_options(cx)),
-            Dialog::Device(input) => card = card.child(self.device_options(input, cx)),
             Dialog::Volume(id) => card = card.child(self.peer_options(id, cx)),
             Dialog::Emoji => {
                 let mut emojis = row().flex_wrap().gap(px(6.));
@@ -2054,135 +2230,8 @@ impl Desk {
                 }
                 card = card.child(emojis);
             }
-            Dialog::Settings => {
-                card = card
-                    .child(
-                        text(
-                            format!("{}   ·   {}", st(&self.user, "name"), self.client.addr),
-                            14.,
-                            LIGHT,
-                        )
-                        .truncate(),
-                    )
-                    .child(self.update_panel(cx))
-                    .when(self.profiles, |card| {
-                        card.child(
-                            row()
-                                .gap(px(9.))
-                                .child(self.avatar(id(&self.user), 42.))
-                                .child(
-                                    chip("portrait", "image", "更换头像")
-                                        .on_click(cx.listener(|s, _, _, cx| s.choose_avatar(cx))),
-                                )
-                                .when(self.data.portraits.contains_key(&id(&self.user)), |r| {
-                                    r.child(
-                                        chip("reset-portrait", "rotate-ccw", "恢复默认").on_click(
-                                            cx.listener(|s, _, _, cx| {
-                                                s.run(json!({"op":"set_avatar","pixels":null}), cx)
-                                            }),
-                                        ),
-                                    )
-                                }),
-                        )
-                    })
-                    .child(
-                        chip("audio-setup", "headphones", "语音与音频")
-                            .h(px(38.))
-                            .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Sound, w, cx))),
-                    )
-                    .child(
-                        row()
-                            .gap(px(8.))
-                            .child(
-                                chip(
-                                    "toggle",
-                                    "gamepad-2",
-                                    if self.overlay.is_some() {
-                                        "关闭游戏浮窗"
-                                    } else {
-                                        "开启游戏浮窗"
-                                    },
-                                )
-                                .flex_1()
-                                .on_click(cx.listener(|s, _, _, cx| s.toggle_overlay(cx))),
-                            )
-                            .when(self.overlay.is_some(), |r| {
-                                r.child(chip("show-overlay", "eye", "显隐").on_click(cx.listener(
-                                    |s, _, _, _| {
-                                        if let Some(o) = &s.overlay {
-                                            o.toggle_visibility();
-                                        }
-                                    },
-                                )))
-                                .child(
-                                    chip("move-overlay", "move", "移动").on_click(cx.listener(
-                                        |s, _, _, _| {
-                                            if let Some(o) = &s.overlay {
-                                                o.move_corner();
-                                            }
-                                        },
-                                    )),
-                                )
-                            }),
-                    )
-                    .child(text(
-                        self.overlay
-                            .as_ref()
-                            .map(Overlay::shortcuts)
-                            .unwrap_or("通话时显示发言人、静音及共享状态。"),
-                        12.,
-                        SOFT,
-                    ))
-                    .when_some(self.overlay.as_ref(), |r, o| {
-                        r.child(text(o.voice_keys(), 12., MINT)).child(
-                            chip(
-                                "overlay-chat",
-                                "message-circle",
-                                if self.overlay_chat {
-                                    "空闲显示聊天和私信 · 已开启"
-                                } else {
-                                    "空闲显示聊天和私信 · 已关闭"
-                                },
-                            )
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.overlay_chat = !s.overlay_chat;
-                                s.update_overlay();
-                                cx.notify();
-                            })),
-                        )
-                    })
-                    .child(bold("聊天命令", 14., WHITE))
-                    .child(
-                        col()
-                            .id("plugin-list")
-                            .max_h(px(174.))
-                            .overflow_y_scroll()
-                            .child(text(self.plugins.help(), 13., LIGHT))
-                            .when(!self.plugin_error.is_empty(), |s| {
-                                s.child(text(self.plugin_error.clone(), 13., RED))
-                            }),
-                    )
-                    .child(
-                        chip("reload", "refresh-cw", "重新加载插件").on_click(cx.listener(
-                            |s, _, _, cx| {
-                                match Plugins::load() {
-                                    Ok(p) => {
-                                        s.plugins = p;
-                                        s.plugin_error.clear();
-                                        s.notify("插件已重新加载");
-                                    }
-                                    Err(e) => s.plugin_error = e,
-                                };
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(chip("logout", "log-out", "退出账号").on_click(cx.listener(
-                        |s, _, _, cx| {
-                            s.logout();
-                            cx.notify();
-                        },
-                    )));
+            Dialog::Settings | Dialog::Sound | Dialog::Device(_) => {
+                unreachable!("settings workspace")
             }
             Dialog::Invite => {
                 if self.data.can(perm::INVITE) {
@@ -2226,7 +2275,7 @@ impl Desk {
                         .gap(px(12.))
                         .child(self.avatar(n, 42.))
                         .child(bold(name.clone(), 16., WHITE).truncate())
-                        .child(badge(groups::member_label(member), MINT, 0x203832)),
+                        .child(badge(groups::member_label(member), ACCENT, SELECTED)),
                 );
                 if n != id(&self.user) {
                     let friend = find(&self.data.friends, n);
@@ -2279,8 +2328,8 @@ impl Desk {
                     if self.busy { "处理中…" } else { action },
                     "check",
                 )
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.submit(cx);
+                .on_click(cx.listener(|s, _, win, cx| {
+                    s.submit(win, cx);
                     cx.notify();
                 })),
             );
@@ -2327,7 +2376,9 @@ impl Desk {
                     .id("dialog-scroll")
                     .max_h(relative(0.96))
                     .overflow_y_scroll()
-                    .child(card),
+                    .child(card.with_animation("panel-entry", entrance(), |card, t| {
+                        card.relative().top(px(12. * (1. - t))).opacity(t)
+                    })),
             )
     }
 }
@@ -2337,12 +2388,7 @@ impl Render for Desk {
         if std::mem::take(&mut self.clear_inputs) {
             cx.defer_in(w, |s, w, cx| {
                 clear(&s.password, w, cx);
-                let raw = s
-                    .history
-                    .drafts
-                    .remove(&(s.data.server, s.data.target))
-                    .unwrap_or_default();
-                s.draft.update(cx, |v, cx| v.set_value(raw, w, cx));
+                s.restore_draft(w, cx);
                 if s.page == Page::Login {
                     focus(&s.username, w, cx);
                 }
@@ -2361,18 +2407,25 @@ impl Render for Desk {
             .bg(rgb(BG))
             .child(
                 TitleBar::new()
-                    .bg(rgb(0x141619))
+                    .bg(rgb(0x11142a))
                     .border_color(rgb(EDGE))
                     .child(
                         row()
                             .gap(px(9.))
                             .pl(px(6.))
-                            .child(icon("audio-lines", 17., MINT))
+                            .child(icon("audio-lines", 17., ACCENT))
                             .child(text("4dm  社区", 12., WHITE))
                             .child(badge(env!("CARGO_PKG_VERSION"), LIGHT, BUTTON)),
                     ),
             );
-        if home {
+        let preferences = matches!(
+            self.modal,
+            Some(Dialog::Settings | Dialog::Sound | Dialog::Device(_))
+        );
+        if !preferences || self.section != Section::Studio || self.call.is_some() {
+            self.audio.studio.stop();
+        }
+        if home && !preferences {
             let mut content = row().flex_1().min_h_0().w_full();
             let expanded = self.in_call() && self.call.as_ref().is_some_and(|c| c.expanded);
             if !expanded {
@@ -2445,10 +2498,28 @@ impl Render for Desk {
                 );
             }
             root = root.child(content);
-        } else {
-            root = root.child(div().flex_1().min_h_0().child(self.signin(cx)));
+        } else if !home {
+            root = root.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.signin(w.viewport_size(), cx)),
+            );
         }
-        if let Some(d) = self.modal {
+        let scene = if preferences {
+            Some((
+                self.section as usize,
+                self.section.scene(self.audio.prefs.volumes),
+            ))
+        } else if self.modal == Some(Dialog::Inbox) {
+            Some(self.inbox.scene())
+        } else {
+            None
+        };
+        self.motion.frame(scene, w, cx);
+        if preferences {
+            root = root.child(self.settings_view(w.viewport_size(), cx));
+        } else if let Some(d) = self.modal {
             root = root.child(self.panel(d, cx));
         }
         let err = home && self.modal.is_none() && !self.error.is_empty();
@@ -2462,7 +2533,7 @@ impl Render for Desk {
                     .child(
                         row()
                             .max_w(px(540.))
-                            .bg(rgb(0x343940))
+                            .bg(rgb(0x343958))
                             .rounded(px(10.))
                             .px(px(16.))
                             .py(px(10.))

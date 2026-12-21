@@ -4,14 +4,17 @@ use gpui_kit::{
     prelude::FluentBuilder,
 };
 
-const BG: u32 = 0x111316;
-const PANEL: u32 = 0x191b20;
-const EDGE: u32 = 0x2b2d33;
-const WHITE: u32 = 0xf3f5f7;
-const LIGHT: u32 = 0xc1c5cd;
-const SOFT: u32 = 0x939aa7;
+const BG: u32 = 0x10111c;
+const PANEL: u32 = 0x181a29;
+const EDGE: u32 = 0x2a2d41;
+const WHITE: u32 = 0xf2f3ff;
+const LIGHT: u32 = 0xd8daee;
+const SOFT: u32 = 0x9ea3bf;
+const PRIMARY: u32 = 0x7362ed;
+const ACCENT: u32 = 0xbaafff;
+const SELECTED: u32 = 0x322d58;
 const MINT: u32 = 0x69ebbe;
-const BUTTON: u32 = 0x292c32;
+const BUTTON: u32 = 0x25283c;
 const RED: u32 = 0xff767e;
 const TINT: [u32; 4] = [0x372c4b, 0x43352c, 0x223d3b, 0x432d39];
 const COLORS: [u32; 4] = [0xccaaff, 0xffc484, 0x76e5ca, 0xffa7c5];
@@ -41,7 +44,7 @@ fn icon(s: &str, size: f32, color: u32) -> Icon {
         .size(px(size))
         .text_color(rgb(color))
 }
-fn button(id: impl Into<ElementId>) -> Stateful<Div> {
+fn control(id: impl Into<ElementId>) -> Stateful<Div> {
     row()
         .id(id)
         .cursor_pointer()
@@ -49,16 +52,24 @@ fn button(id: impl Into<ElementId>) -> Stateful<Div> {
         .justify_center()
         .gap(px(8.))
         .rounded(px(9.))
-        .hover(|s| s.opacity(0.78))
-        .active(|s| s.opacity(0.75))
+}
+fn quiet_button(id: impl Into<ElementId>) -> Stateful<Div> {
+    control(id)
+        .hover(|s| s.bg(rgba(0x969fff2b)))
+        .active(|s| s.bg(rgba(0x969fff46)))
+}
+fn button(id: impl Into<ElementId>) -> Stateful<Div> {
+    control(id)
+        .hover(|s| s.opacity(0.88))
+        .active(|s| s.opacity(0.68))
 }
 fn solid(id: &'static str, label: &'static str, glyph: &str) -> Stateful<Div> {
     button(id)
-        .bg(rgb(MINT))
+        .bg(rgb(PRIMARY))
         .px(px(16.))
         .h(px(42.))
-        .child(icon(glyph, 18., 0x10251f))
-        .child(bold(label, 14., 0x10251f))
+        .child(icon(glyph, 18., WHITE))
+        .child(bold(label, 14., WHITE))
 }
 fn badge(label: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
     row()
@@ -936,8 +947,8 @@ fn field(state: &Entity<InputState>, glyph: &str, busy: bool) -> Div {
         .w_full()
         .rounded(px(11.))
         .border_1()
-        .border_color(rgb(0x3a3f47))
-        .bg(rgb(0x1e2127))
+        .border_color(rgb(0x3d4261))
+        .bg(rgb(0x14182d))
         .child(icon(glyph, 19., SOFT))
         .child(fill().child(Input::new(state).appearance(false).readonly(busy)))
 }

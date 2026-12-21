@@ -72,6 +72,10 @@ pub struct Sound {
     pub effects: [bool; 3],
     pub quality: usize,
     pub ai: bool,
+    pub preset: u8,
+    pub bypass: bool,
+    pub pitch: i8,
+    pub mix: u8,
     pub bitrate: usize,
 }
 impl Default for Sound {
@@ -83,14 +87,30 @@ impl Default for Sound {
             effects: [true; 3],
             quality: 1,
             ai: true,
+            preset: 0,
+            bypass: false,
+            pitch: 0,
+            mix: 100,
             bitrate: 1,
         }
     }
 }
 impl Sound {
+    pub fn effect(&self) -> fourdm_audio::Effect {
+        if self.bypass {
+            return fourdm_audio::Effect::default();
+        }
+        fourdm_audio::Effect::new(self.preset, self.pitch, self.mix)
+    }
     fn parse(contents: &str) -> Self {
         let mut sound: Self = serde_json::from_str(contents).unwrap_or_default();
         sound.volumes = sound.volumes.map(|v| v.min(200));
+        if sound.preset > 5 {
+            sound.preset = 0;
+            sound.pitch = 0;
+        }
+        sound.pitch = sound.pitch.clamp(-12, 12);
+        sound.mix = sound.mix.min(100);
         sound.quality = sound.quality.min(4);
         sound.bitrate = sound.bitrate.min(2);
         sound
@@ -131,6 +151,13 @@ mod tests {
         assert_eq!(sound.volumes, [0, 155, 200]);
         assert_eq!(sound.quality, 4);
         assert!(sound.ai);
+        assert!(!sound.effect().active());
+        sound.preset = 3;
+        sound.pitch = -6;
+        sound.mix = 73;
+        assert!(sound.effect().active());
+        sound.bypass = true;
+        assert!(!sound.effect().active());
         assert_eq!(Sound::parse(r#"{"bitrate":44}"#).bitrate, 2);
         assert_eq!(sound.input.as_deref(), Some("耳机"));
         sound.effects[0] = false;

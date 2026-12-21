@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 pub(super) struct Panel {
     pub prefs: settings::Sound,
     pub sliders: [Entity<SliderState>; 4],
+    pub studio: studio::Studio,
     pub peers: BTreeMap<Id, u16>,
     devices: fourdm_audio::Devices,
     scanning: bool,
@@ -45,6 +46,7 @@ impl Panel {
             state
         });
         Self {
+            studio: studio::Studio::new(&prefs, cx),
             prefs,
             sliders,
             devices: Default::default(),
@@ -54,7 +56,7 @@ impl Panel {
     }
 }
 impl Desk {
-    fn apply_audio(&self) {
+    pub(super) fn apply_audio(&self) {
         if let Some(call) = &self.call {
             call.send(Command::Configure(self.audio.prefs.clone()));
         }
@@ -88,22 +90,25 @@ impl Desk {
     fn slider(&self, i: usize, label: &'static str, cx: &App) -> Div {
         let slider = &self.audio.sliders[i];
         let value = slider.read(cx).value().start().round() as u16;
+        let color = motion::LEVEL_COLORS.get(i).copied().unwrap_or(ACCENT);
         row()
             .gap(px(14.))
             .h(px(37.))
             .flex_shrink_0()
             .child(text(label, 14., LIGHT).w(px(100.)))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Slider::new(slider).accessibility_label(label)),
+                div().flex_1().min_w_0().child(
+                    Slider::new(slider)
+                        .bg(rgb(color))
+                        .text_color(rgb(WHITE))
+                        .accessibility_label(label),
+                ),
             )
             .child(
                 bold(
                     format!("{value}%"),
                     14.,
-                    if value == 0 { RED } else { MINT },
+                    if value == 0 { RED } else { color },
                 )
                 .w(px(53.))
                 .text_right(),
@@ -213,54 +218,127 @@ impl Desk {
                     ),
             )
     }
-    pub(super) fn audio_options(&self, cx: &mut Context<Self>) -> Div {
-        let mut controls = col().gap(px(10.));
-        for (input, label, glyph) in [(true, "输入设备", "mic"), (false, "输出设备", "headphones")]
-        {
+    pub(super) fn audio_options(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        let mut devices = row().gap(px(14.));
+        for (input, label, glyph, color) in [
+            (true, "输入设备", "mic", 0x8ac8ff),
+            (false, "输出设备", "headphones", ACCENT),
+        ] {
             let (selected, names) = self.endpoints(input);
             let lost =
                 !self.audio.scanning && selected.as_ref().is_some_and(|s| !names.contains(s));
             let name = selected
                 .clone()
                 .unwrap_or_else(|| "跟随系统默认设备".into());
-            controls = controls.child(
-                button(("picker", input as usize))
-                    .h(px(49.))
-                    .px(px(13.))
-                    .bg(rgb(BUTTON))
-                    .gap(px(10.))
-                    .child(icon(glyph, 18., MINT))
-                    .child(text(label, 13., LIGHT))
-                    .child(bold(name, 14., WHITE).truncate().flex_1().text_right())
+            devices = devices.child(
+                quiet_button(("picker", input as usize))
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(14.))
+                    .h(px(if compact { 69. } else { 88. }))
+                    .px(px(17.))
+                    .rounded(px(16.))
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(EDGE))
+                    .child(
+                        row()
+                            .size(px(40.))
+                            .rounded(px(13.))
+                            .bg(rgb(color).opacity(0.14))
+                            .justify_center()
+                            .child(icon(glyph, 20., color)),
+                    )
+                    .child(
+                        col()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(3.))
+                            .child(text(label, 12., SOFT))
+                            .child(bold(name, 14., WHITE).truncate()),
+                    )
                     .when(lost, |r| r.child(text("离线", 12., RED)))
-                    .child(icon("chevron-right", 16., SOFT))
+                    .child(icon("chevron-down", 16., SOFT))
                     .on_click(cx.listener(move |s, _, w, cx| s.open(Dialog::Device(input), w, cx))),
             );
         }
-        controls = controls
+        let card = || {
+            col()
+                .bg(rgb(PANEL))
+                .rounded(px(17.))
+                .border_1()
+                .border_color(rgb(EDGE))
+                .px(px(20.))
+                .py(px(if compact { 10. } else { 17. }))
+                .gap(px(if compact { 6. } else { 10. }))
+        };
+        let controls = col()
+            .gap(px(if compact { 10. } else { 17. }))
+            .child(devices)
             .child(
-                col()
-                    .py(px(5.))
-                    .child(self.slider(0, "麦克风增益", cx))
-                    .child(self.slider(1, "播放总音量", cx))
-                    .child(self.slider(2, "共享声音", cx)),
-            )
-            .child(text("共享声音仅调节你听到的远端系统声音。", 12., SOFT))
-            .child(bold("麦克风处理", 14., WHITE).mt(px(6.)));
+                card()
+                    .child(
+                        row()
+                            .child(bold("音量调节", 16., WHITE))
+                            .child(fill())
+                            .child(text("共享声音仅影响远端系统音频", 12., SOFT)),
+                    )
+                    .child(
+                        row()
+                            .gap(px(27.))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.slider(0, "麦克风增益", cx))
+                                    .child(self.slider(1, "播放总音量", cx))
+                                    .child(self.slider(2, "共享声音", cx)),
+                            )
+                            .child(
+                                self.motion
+                                    .mixer(self.audio.prefs.volumes)
+                                    .bg(rgb(0x252844))
+                                    .rounded(px(13.))
+                                    .overflow_hidden(),
+                            ),
+                    ),
+            );
         let mut switches = row().gap(px(9.));
         for (i, label) in ["背景降噪", "回声消除", "自动增益"].into_iter().enumerate() {
             let enabled = self.audio.prefs.effects[i];
             switches = switches.child(
-                button(("effect", i))
+                quiet_button(("effect", i))
                     .flex_1()
-                    .h(px(41.))
-                    .bg(rgb(if enabled { 0x203832 } else { BUTTON }))
-                    .child(icon(
-                        if enabled { "check" } else { "minus" },
-                        15.,
-                        if enabled { MINT } else { SOFT },
-                    ))
-                    .child(bold(label, 14., if enabled { MINT } else { LIGHT }))
+                    .justify_between()
+                    .px(px(12.))
+                    .h(px(40.))
+                    .bg(rgb(BUTTON))
+                    .child(bold(label, 13., if enabled { WHITE } else { LIGHT }))
+                    .child(
+                        row()
+                            .w(px(34.))
+                            .h(px(20.))
+                            .px(px(3.))
+                            .rounded_full()
+                            .with_spring(
+                                ("effect-spring", i),
+                                SpringAnimation::new(SpringConfig::new(520., 40., 1.))
+                                    .to(if enabled { 1.0f32 } else { 0. })
+                                    .with_epsilon(0.002),
+                                |track, t| {
+                                    let t = t.clamp(0., 1.);
+                                    track
+                                        .bg(rgb(0x505673).blend(rgb(PRIMARY).opacity(t)))
+                                        .child(
+                                            div()
+                                                .ml(px(14. * t))
+                                                .size(px(14.))
+                                                .rounded_full()
+                                                .bg(rgb(WHITE)),
+                                        )
+                                },
+                            ),
+                    )
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.audio.prefs.effects[i] = !enabled;
                         s.apply_audio();
@@ -271,47 +349,57 @@ impl Desk {
         }
         let ai = self.audio.prefs.ai;
         controls
-            .child(switches)
             .child(
-                button("denoiser")
-                    .h(px(34.))
-                    .bg(rgb(BUTTON))
-                    .child(text(
-                        if ai {
-                            "降噪模式   ·   本地 AI  /  RNNoise"
-                        } else {
-                            "降噪模式   ·   标准  /  低占用"
-                        },
-                        13.,
-                        if self.audio.prefs.effects[0] {
-                            MINT
-                        } else {
-                            SOFT
-                        },
-                    ))
-                    .child(icon("refresh-cw", 14., LIGHT))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.audio.prefs.ai = !ai;
-                        s.apply_audio();
-                        s.persist_audio();
-                        cx.notify();
-                    })),
+                card()
+                    .child(
+                        row()
+                            .child(bold("麦克风处理", 16., WHITE))
+                            .child(fill())
+                            .child(
+                                quiet_button("denoiser")
+                                    .px(px(9.))
+                                    .h(px(34.))
+                                    .child(text(
+                                        if ai {
+                                            "降噪模式   ·   本地 AI  /  RNNoise"
+                                        } else {
+                                            "降噪模式   ·   标准  /  低占用"
+                                        },
+                                        13.,
+                                        if self.audio.prefs.effects[0] {
+                                            MINT
+                                        } else {
+                                            SOFT
+                                        },
+                                    ))
+                                    .child(icon("refresh-cw", 14., LIGHT))
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.audio.prefs.ai = !ai;
+                                        s.apply_audio();
+                                        s.persist_audio();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(switches),
             )
             .child(
                 row()
-                    .mt(px(10.))
-                    .border_t_1()
-                    .border_color(rgb(EDGE))
-                    .pt(px(15.))
+                    .mt(px(0.))
                     .child(text("设置自动保存  ·  Opus 48 kHz", 13., SOFT))
                     .child(fill())
                     .child(
                         chip("default-audio", "refresh-cw", "恢复默认").on_click(cx.listener(
                             |s, _, w, cx| {
                                 let quality = s.audio.prefs.quality;
+                                let old = &s.audio.prefs;
                                 s.audio.prefs = settings::Sound {
                                     quality,
-                                    bitrate: s.audio.prefs.bitrate,
+                                    bitrate: old.bitrate,
+                                    preset: old.preset,
+                                    bypass: old.bypass,
+                                    pitch: old.pitch,
+                                    mix: old.mix,
                                     ..Default::default()
                                 };
                                 for slider in &s.audio.sliders[..3] {

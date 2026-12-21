@@ -102,12 +102,33 @@ impl Client {
         if bytes.len() > MAX {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        let retry = req["op"] == "send" && req["nonce"].is_string();
+        drop(req);
+        let result = self.transmit(&bytes);
+        if retry
+            && result.as_ref().is_err_and(|e| {
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                )
+            })
+        {
+            return self.transmit(&bytes);
+        }
+        result
+    }
+    fn transmit(&self, bytes: &[u8]) -> io::Result<Value> {
         if self.secure() {
-            Self::exchange(self.tls(3)?, &bytes)
+            Self::exchange(self.tls(3)?, bytes)
         } else {
             let stream = crate::room::handshake(&self.addr, 3)?;
             stream.set_read_timeout(Some(Duration::from_secs(12)))?;
-            Self::exchange(stream, &bytes)
+            Self::exchange(stream, bytes)
         }
     }
     fn exchange(mut stream: impl Read + Write, bytes: &[u8]) -> io::Result<Value> {
@@ -138,4 +159,40 @@ impl Client {
         }
         Ok(reply)
     }
+}
+
+#[test]
+fn lost_send_ack_reuses_the_same_payload_and_nonce() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = Client {
+        addr: listener.local_addr().unwrap().to_string(),
+        ..Client::default()
+    };
+    let worker = std::thread::spawn(move || {
+        let mut previous = Vec::new();
+        for attempt in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut header = [0; 5];
+            socket.read_exact(&mut header).unwrap();
+            assert_eq!(&header, b"ECH2\x03");
+            socket.write_all(b"ECH2").unwrap();
+            let mut len = [0; 4];
+            socket.read_exact(&mut len).unwrap();
+            let mut bytes = vec![0; u32::from_be_bytes(len) as usize];
+            socket.read_exact(&mut bytes).unwrap();
+            if attempt == 0 {
+                previous = bytes;
+                continue;
+            }
+            assert_eq!(bytes, previous);
+            let reply = br#"{"id":7,"duplicate":true}"#;
+            socket
+                .write_all(&(reply.len() as u32).to_be_bytes())
+                .unwrap();
+            socket.write_all(reply).unwrap();
+        }
+    });
+    let result=client.rpc(json!({"op":"send","nonce":uuid::Uuid::new_v4().to_string(),"text":"retry","channel":1})).unwrap();
+    assert_eq!(result["id"], 7);
+    worker.join().unwrap();
 }

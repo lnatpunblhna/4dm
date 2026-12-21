@@ -1,0 +1,324 @@
+// Browser peers use audio/video transceivers. The lower ID offers once.
+// Switching from camera to display uses replaceTrack, without renegotiation.
+export function browserCall({ $, el, btn, api, notice, refresh }) {
+  let current = null;
+  const request = (c, op, extra = {}, keepalive = false) =>
+    api("web_" + op, { ...c.target, session: c.session, ...extra }, keepalive);
+  function tile(name, local) {
+    const video = el("video"),
+      caption = el("figcaption", "truncate", name);
+    video.playsInline = true;
+    video.autoplay = true;
+    video.muted = local;
+    video.hidden = true;
+    const fig = el("figure", "", video, caption);
+    const expand = btn("全屏", "expand", () => video.requestFullscreen());
+    expand.hidden = true;
+    fig.append(expand);
+    if (!local) {
+      const volume = el("input", "volume");
+      volume.type = "range";
+      volume.min = 0;
+      volume.max = 100;
+      volume.value = 100;
+      volume.setAttribute("aria-label", name + " 的音量");
+      volume.oninput = () => {
+        video.volume = Number(volume.value) / 100;
+        video.muted = video.volume === 0;
+      };
+      fig.append(volume);
+    }
+    $("videos").append(fig);
+    const play = btn(
+      "播放声音",
+      "voice",
+      async () => {
+        await video.play();
+        play.remove();
+      },
+      "",
+      "播放声音",
+    );
+    return {
+      fig,
+      video,
+      caption,
+      display(show) {
+        video.hidden = !show;
+        expand.hidden = !show;
+      },
+      play() {
+        video
+          .play()
+          .then(() => play.remove())
+          .catch(() => fig.append(play));
+      },
+    };
+  }
+  function controls(c) {
+    if (c !== current) return;
+    const online = [...c.peers.values()].filter((p) => p.pc.connectionState === "connected").length;
+    const status = c.failures
+      ? "正在重连…"
+      : c.target.user && !c.peers.size
+        ? "等待接听…"
+        : online + "/" + c.peers.size + " 已连接";
+    const buttons = [el("span", "stretch truncate", c.name + " · " + status)];
+    for (const [device, label, image] of [
+      ["audio", "麦克风", "mic"],
+      ["camera", "摄像头", "camera"],
+      ["screen", "共享屏幕", "screen"],
+    ]) {
+      if (device === "screen" && !navigator.mediaDevices?.getDisplayMedia) continue;
+      const enabled = device === "audio" ? !!c.audio : device === c.source;
+      const b = btn(
+        (enabled ? "关闭" : "开启") + label,
+        image,
+        () => toggle(c, device),
+        enabled ? "active" : "",
+      );
+      b.setAttribute("aria-pressed", enabled);
+      b.disabled = c.changing;
+      buttons.push(b);
+    }
+    buttons.push(btn("离开通话", "exit", () => leave(), "danger"));
+    $("controls").replaceChildren(...buttons);
+  }
+  async function signal(c, p, data) {
+    for (let attempt = 0; attempt < 4 && c === current && c.peers.get(p.id) === p; attempt++) {
+      if (!(await request(c, "signal", { to: p.id, generation: p.generation, data })).retry) return;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+  }
+  function media(c) {
+    return { mic: !!c.audio, source: c.source };
+  }
+  async function toggle(c, device) {
+    if (c !== current || c.changing) return;
+    const kind = device === "audio" ? "audio" : "video";
+    const enable = kind === "audio" ? !c.audio : c.source !== device;
+    c.changing = true;
+    controls(c);
+    try {
+      let next = null;
+      if (enable) {
+        const stream =
+          device === "screen"
+            ? await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false })
+            : await navigator.mediaDevices.getUserMedia(
+                kind === "audio"
+                  ? { audio: { echoCancellation: true, noiseSuppression: true } }
+                  : { video: { width: { ideal: 960 } } },
+              );
+        next = stream.getTracks()[0];
+        if (current !== c) {
+          next.stop();
+          return;
+        }
+        next.onended = () => {
+          if (c[kind] === next) toggle(c, device);
+        };
+      }
+      c[kind]?.stop();
+      c[kind] = next;
+      if (kind === "video") {
+        c.source = next ? device : null;
+        c.local.video.srcObject = next ? new MediaStream([next]) : null;
+        c.local.display(!!next);
+      }
+      c.local.caption.textContent = c.audio ? "我 · 麦克风已开" : "我 · 已静音";
+      controls(c);
+      const results = await Promise.allSettled(
+        [...c.peers.values()].map(async (p) => {
+          if (!p[kind]) return;
+          await p[kind].sender.replaceTrack(next);
+          await signal(c, p, media(c));
+        }),
+      );
+      if (results.some((x) => x.status === "rejected")) notice("部分连接未能切换设备，请重新加入");
+    } catch (e) {
+      notice(e.name === "NotAllowedError" ? "未授予采集权限" : e.message);
+    } finally {
+      c.changing = false;
+      controls(c);
+    }
+  }
+  function drop(c, id) {
+    const p = c.peers.get(id);
+    if (!p) return;
+    c.peers.delete(id);
+    p.pc.close();
+    p.tile.video.srcObject = null;
+    p.tile.fig.remove();
+  }
+  function peer(c, user) {
+    const pc = new RTCPeerConnection({ iceServers: c.ice });
+    const p = { id: user.id, generation: user.generation, pc, tile: tile(user.name, false) };
+    c.peers.set(p.id, p);
+    if (c.uid < user.id)
+      for (const k of ["audio", "video"]) p[k] = pc.addTransceiver(c[k] || k, { direction: "sendrecv" });
+    const remote = new MediaStream();
+    p.tile.video.srcObject = remote;
+    pc.ontrack = (event) => {
+      remote.addTrack(event.track);
+      p.tile.play();
+    };
+    pc.onconnectionstatechange = () => {
+      controls(c);
+      if (pc.connectionState === "failed" && current === c)
+        notice(user.name + " 连接失败，请检查网络或中继配置");
+    };
+    return p;
+  }
+  async function describe(c, p) {
+    const pc = p.pc;
+    await pc.setLocalDescription();
+    if (pc.iceGatheringState !== "complete")
+      await new Promise((resolve) => {
+        const finish = () => {
+          clearTimeout(timer);
+          pc.removeEventListener("icegatheringstatechange", done);
+          resolve();
+        };
+        const done = () => {
+          if (pc.iceGatheringState === "complete") finish();
+        };
+        const timer = setTimeout(finish, c.ice.length ? 5500 : 3000);
+        pc.addEventListener("icegatheringstatechange", done);
+      });
+    await signal(c, p, { description: pc.localDescription, ...media(c) });
+  }
+  async function update(c, { peers, signals }) {
+    if (c !== current) return;
+    for (const [id, p] of c.peers)
+      if (!peers.some((u) => u.id === id && u.generation === p.generation)) drop(c, id);
+    const tasks = [];
+    for (const user of peers) {
+      let p = c.peers.get(user.id);
+      if (!p) {
+        p = peer(c, user);
+        if (c.uid < user.id) tasks.push(describe(c, p));
+      }
+      for (const { from, data } of signals) {
+        if (from !== user.id) continue;
+        p.tile.display(!!data.source);
+        p.tile.caption.textContent = user.name + (data.mic ? "" : " · 已静音");
+        const sdp = data.description;
+        if (!sdp || sdp.type !== (c.uid < from ? "answer" : "offer")) continue;
+        tasks.push(
+          (async () => {
+            await p.pc.setRemoteDescription(sdp);
+            if (sdp.type === "offer") {
+              for (const t of p.pc.getTransceivers()) {
+                const k = t.receiver.track.kind;
+                t.direction = "sendrecv";
+                p[k] = t;
+                await t.sender.replaceTrack(c[k] || null);
+              }
+              await describe(c, p);
+            }
+          })(),
+        );
+      }
+    }
+    controls(c);
+    const results = await Promise.allSettled(tasks);
+    if (results.some((x) => x.status === "rejected") && c === current) notice("部分连接协商失败，请重新加入");
+  }
+  async function poll(c) {
+    if (current !== c) return;
+    try {
+      const data = await request(c, "poll");
+      c.failures = 0;
+      c.lastSeen = Date.now();
+      await update(c, data);
+      if (current === c) setTimeout(() => poll(c), 850);
+    } catch (e) {
+      if (current === c) {
+        if (e.transient && ++c.failures <= 2 && Date.now() - c.lastSeen < 10000) {
+          controls(c);
+          setTimeout(() => poll(c), 500 * c.failures);
+          return;
+        }
+        notice(e.message);
+        await leave();
+      }
+    }
+  }
+  async function leave() {
+    const c = current;
+    if (!c) return;
+    current = null;
+    c.audio?.stop();
+    c.video?.stop();
+    for (const id of c.peers.keys()) drop(c, id);
+    $("call").hidden = true;
+    $("videos").replaceChildren();
+    $("controls").replaceChildren();
+    await request(c, "leave", {}, true).catch(() => {});
+    refresh();
+  }
+  async function join(room, answer) {
+    if (current) return notice("请先离开当前通话");
+    if (!window.isSecureContext || !window.RTCPeerConnection) return notice("通话需要 HTTPS 或本机浏览器");
+    const c = {
+      target: room.kind ? { channel: room.id } : { user: room.id },
+      failures: 0,
+      lastSeen: Date.now(),
+      name: room.name,
+      session: crypto.randomUUID().replaceAll("-", ""),
+      peers: new Map(),
+      source: null,
+    };
+    current = c;
+    try {
+      const result = await request(c, "join", { answer });
+      if (current !== c) {
+        await request(c, "leave");
+        return;
+      }
+      c.uid = result.id;
+      c.ice = result.ice_servers || [];
+      $("incoming").replaceChildren();
+      c.local = tile("我 · 已静音", true);
+      $("call").hidden = false;
+      controls(c);
+      refresh();
+      await update(c, result);
+      await poll(c);
+    } catch (e) {
+      if (current === c) await leave();
+      throw e;
+    }
+  }
+  window.addEventListener("pagehide", () => leave());
+  function incoming(friends) {
+    const peer = friends.find((f) => f.web_incoming_call);
+    const target = $("incoming");
+    if (!peer || current) {
+      target.replaceChildren();
+      return;
+    }
+    const answer = peer.web_incoming_call;
+    target.replaceChildren(
+      el("strong", "stretch truncate", peer.name + " 来电"),
+      btn("接听", "voice", () => join(peer, answer), "primary", "接听"),
+      btn(
+        "拒绝",
+        "close",
+        async () => {
+          await api("web_decline", {
+            user: peer.id,
+            answer,
+            session: crypto.randomUUID().replaceAll("-", ""),
+          });
+          target.replaceChildren();
+          refresh();
+        },
+        "danger",
+        "拒绝",
+      ),
+    );
+  }
+  return { join, leave, incoming };
+}

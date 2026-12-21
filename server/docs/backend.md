@@ -1,4 +1,4 @@
-# 4dm 0.8.0 服务端与接口
+# 4dm 0.8.3 服务端与接口
 
 ## 社区身份组权限
 
@@ -31,6 +31,73 @@ cargo build --release --locked -p fourdm-server
 ./target/release/4dm-server 127.0.0.1:47830 --db ./4dm.sqlite3
 ```
 
+### 网页入口
+
+单独运行服务端时，HTTP 默认关闭。添加 `--web 127.0.0.1:8787` 可启用内置网页，浏览器打开 `http://127.0.0.1:8787/`。网页与原生端使用同一个进程、同一套社区权限和 SQLite 数据库。`--no-register` 对两端同时生效。默认只接受匹配网页端口的本机 Host 与同源 POST 请求。
+
+![网页版登录](../../docs/images/web-login.png)
+
+供手机或其他设备使用时，请将网页放在专用 HTTPS 域名的根路径。以本机反向代理和 `chat.example.com` 为例，保留代理入口的 Host 和浏览器发送的 Origin。以下参数只启用本机 HTTP，原生 TCP 仍只监听回环地址。
+
+```sh
+4dm-server 127.0.0.1:47830 --web 127.0.0.1:8787 --web-origin https://chat.example.com
+```
+
+对应的 Caddyfile 示例，需要自行将域名解析到服务器并配置 HTTPS 所需的网络访问。
+
+```caddyfile
+chat.example.com {
+    reverse_proxy 127.0.0.1:8787
+}
+```
+
+- `--web-origin` 只接受一个 HTTPS 来源，不带路径和末尾斜杠。指定后本机 HTTP 页面也须通过该入口访问。不要直接把 HTTP 端口映射到公网。原生端的 `--tls-cert` 和 `--tls-key` 不会给网页加密。
+- 对外部署请限制注册、在反向代理配置请求限速，并避免记录 Authorization 和请求正文。允许 12 MiB 的请求体和超过 30 秒的读取超时。浏览器使用 `sessionStorage` 保存登录令牌，仅向同源服务发送。使用邀请链接的用户仍需登录并确认加入。
+- 网页 `POST /api` 接受 JSON 请求，操作字段与原生 RPC 相同，认证使用 `Authorization: Bearer <token>`。网页端只开放所需操作。`POST /watch` 接收 `channel` 或好友 `user`，以及可选的上次 `version`。权限验证通过后返回版本标识。版本相同则等待变化，最长等待 18 秒。客户端发现变化后使用 `messages` 重新读取。该接口不会返回消息内容或推进已读位置。
+- 浏览器端 `web_join`、`web_poll`、`web_signal`、`web_leave` 复用语音频道权限和会话回收机制。浏览器直接传输音视频轨道，每一对成员独立连接。网页成员列在 `web_participants`，原生端成员列在 `participants`。两个房间的信令互相隔离。网页好友通话改用 `user` 指定已确认的好友，`friends` 列表用 `web_incoming_call` 提供来电标识，原样传给 `web_join` 或 `web_decline` 的 `answer`。网页信令建议附带接收方的 `generation`，避免发送给已重连的旧连接。切到后台后浏览器可能限制采集或暂停通话。
+
+### 网页通话中继
+
+默认不联系第三方 ICE 服务。跨网络连接需要时，可准备独立的 STUN 或 TURN 服务并传入 `--web-ice /etc/4dm/ice.json`。容器请将配置文件只读挂载到相同路径，确保 UID 10001 可读。文件格式为 UTF-8 JSON 数组，请替换示例地址和凭据。
+
+```json
+[
+  {"urls":"stun:turn.example.com:3478"},
+  {"urls":["turn:turn.example.com:3478?transport=udp","turns:turn.example.com:5349?transport=tcp"],"username":"4dm","credential":"replace-with-relay-password"}
+]
+```
+
+仅成功加入网页通话的用户会从 HTTP 的 `web_join` 响应取得 `ice_servers`。**能加入通话的用户可以看到配置中的 TURN 凭据**。请为该实例单独分配受限账号，配置流量配额、限制中继目的地并定期轮换。不要填入管理密码或用于签发临时凭据的共享密钥。配置更新后重启服务。示例没有自动安装 TURN，也不会将媒体转发给原生客户端。可用 `WEB_TEST_ICE` 环境变量给浏览器测试指定配置文件，强制走中继并检查两端选中的候选类型。
+
+### 容器部署
+
+在源码仓库根目录运行 `docker compose up -d --build`。构建使用工作区的 Cargo.lock，只编译服务端。容器以 UID/GID 10001 运行，数据库在命名卷 `data` 的 `/data/4dm.sqlite3`。默认仅向宿主机回环地址发布端口，网页使用 8787，原生 TCP 使用 47830。设置反向代理时在 `command` 列表后追加 `"--web-origin", "https://chat.example.com"` 两个参数。
+
+已有 Linux amd64 离线镜像时，也可以单独启动。以下命令使用独立卷，和 Compose 二选一。
+
+```sh
+docker load -i 4dm-server-linux-amd64.tar.gz
+docker run -d --name fourdm --init --restart unless-stopped \
+  --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+  -v fourdm-data:/data -p 127.0.0.1:47830:47830 -p 127.0.0.1:8787:8787 \
+  localhost/4dm-server:0.8.3 --web 0.0.0.0:8787
+```
+
+Compose 停服备份示例（在仓库根目录执行）。
+
+```sh
+docker compose stop server
+mkdir -p ./backup
+docker compose cp server:/data/. ./backup/
+docker compose start server
+```
+
+先在受控环境注册账号。对外提供 TLS 服务时，在 `compose.yaml` 的 `server` 下为现有 `volumes` 追加只读证书目录，例如 `/etc/fourdm/certs:/certs:ro`。确保容器用户有权读取证书和私钥，并添加下列启动参数。随后将端口映射的 `127.0.0.1` 替换为预期监听的网卡地址，配置防火墙后执行 `docker compose up -d`。不要将私钥放在构建目录。
+
+```yaml
+    command: ["--tls-cert", "/certs/fullchain.pem", "--tls-key", "/certs/privkey.pem", "--no-register"]
+```
+
 ### TLS 与账号管理
 
 服务端使用 `--tls-cert` 和 `--tls-key` 同时指定 PEM 证书链和未加密 PEM 私钥。证书链从服务端证书开始，后接中间证书。限制私钥的文件权限，证书续期后重启服务端。参数不完整或证书与密钥不匹配时启动失败。
@@ -46,7 +113,7 @@ cargo build --release --locked -p fourdm-server
 - 数据位置相对于**启动时的工作目录**。建议使用固定绝对路径。只启动一个服务端实例管理同一数据库，因为通话状态在本进程中。备份时先停服，保留数据库及同名 `-wal`、`-shm` 文件或使用 SQLite 在线备份接口。请限制文件访问并监控磁盘空间，当前没有自动附件清理。
 - 普通模式使用 WebRTC IPv4 UDP 直连，允许旧版 ECH2 临时房间。TLS 模式通过同一端口转发 WebRTC 数据报，不支持旧版临时房间。转发采用 4dm 自有协议，未实现标准 TURN 或 SFU。
 
-## TCP 请求格式## TCP 请求格式
+## TCP 请求格式
 
 每个请求新建一条 TCP 连接。TLS 模式先完成证书校验及 TLS 握手。发送 5 个字节 `45 43 48 32 03`，读取服务端返回的四个 ASCII 字节 `ECH2`。之后发送 4 字节无符号大端长度和对应字节数的 UTF-8 JSON。响应同样是 4 字节大端长度和一个 JSON 对象，随后服务端关闭本次连接。收发两端的 JSON 负载上限均为 12 MiB。应用应设置超时，循环读取完整帧，遇到提前断开或超长长度应中止处理。
 
@@ -129,7 +196,7 @@ print(rpc({"op": "hello"}))
 | add_friend | name | 成功，发送申请 |
 | accept_friend | user | 成功，接受对方申请 |
 | remove_friend | user | 成功，取消申请、拒绝申请或解除好友关系 |
-| send | channel 或 user，text，可传 reply_to，附件可传 filename 和 data | 消息 id |
+| send | channel 或 user，text，可传 reply_to 和 nonce，附件可传 filename 和 data | 消息 id，重试命中已有回执时还返回 duplicate=true |
 | messages | channel 或 user，可传 after、before、query、filter，或单独传 around | 消息列表 |
 | set_reaction | channel 或 user，id，emoji，active | 成功，添加或撤回本人的表情回应 |
 | set_bookmark | channel 或 user，id，active | 成功，收藏或取消收藏，仅当前账号可见 |
@@ -141,6 +208,7 @@ print(rpc({"op": "hello"}))
 
 - `channel` 与 `user` 二选一。社区成员可在两种频道发消息。私信的 `user` 是另一方的账号 ID，双方须为已确认好友。解除关系后无法读写历史私信或下载私信附件，恢复好友关系后可再次读取。
 - `text` 的 UTF-8 长度最多 8192 字节。纯文件消息可省略文字。附件名最多 128 字符，不可含目录或路径分隔符。附件内容用标准带填充的 Base64，原始数据最多 8 MiB。调用下载后，客户端应让用户选择本地保存位置。
+- `hello.send_receipts` 为真时，每次新发送可生成一个随机 UUID 作为 `nonce`。连接中断重发相同请求时复用原标识。服务端按账号和标识去重，事务内保留原请求摘要和消息 ID，24 小时后在下次带标识的发送时清理过期回执。重试仍需当前权限。不同内容复用同一标识或重试已删除消息会被拒绝。未提供标识时保持旧行为。
 - 每条消息含 `id, sender, name, text, time, file, filename`。时间是 Unix 秒，文件 ID 是附带文件的消息 ID。无附件时最后两项均为空值。使用 `after=0` 取最新 100 条，`before=最早消息ID` 向前翻页，`after=已读最大ID` 获取后续最多 100 条。边界不含端点，列表按 ID 升序。
 - `query` 最长 128 字符，按字面子串搜索正文、发送者和文件名，忽略 ASCII 字母大小写。可配合翻页。使用 `around=消息ID` 定位时，返回该消息及其前后各至多 10 条消息。目标已删除或不属于此对话时返回空列表。
 - `filter` 可取 `files`、`saved` 或 `pinned`，分别返回当前对话内附带文件的消息、自己的收藏或频道置顶。私信不支持置顶。筛选可与搜索和翻页组合，与 `around` 互斥。列表不包含附件内容。
@@ -149,6 +217,14 @@ print(rpc({"op": "hello"}))
 - `reply_to` 必须是同一对话内存在的消息 ID。回复的 `reply` 字段含 `id, name, text`，其中 `text` 为原文或文件名的前 160 个字符。原文删除后变为 `{"deleted":true}`。编辑正文会更新引用预览，并在原消息上增加 Unix 秒时间戳 `edited_at`。
 - `unread` 只统计已读位置之后由其他人发送的消息。社区计数为各频道之和。初次升级、加入社区和接受好友申请会将相应历史标为已读。`messages` 只读，客户端应在用户看到最新消息时调用 `mark_read`，传入实际显示的最后一条消息 ID。其他设备提交较早的位置不会造成回退。
 - 普通用户可删除本人发送的消息，有管理消息权限的成员可删除所属社区频道的其他消息。管理员无法查看或删除他人的私信。
+
+## 收件箱与讨论串
+
+当 `hello.inbox` 为真时，可以发送 `{"op":"inbox","filter":"unread","query":"周末"}` 并附当前账号的 `token`。筛选值为 `all`（默认）、`unread`、`replies`、`saved`、`files` 或 `pinned`。`replies` 只匹配他人对本人现存消息的直接回复。筛选和搜索仅覆盖当前可读的频道及已确认好友的私信。正文、发送者、文件名、社区名、频道名和私信对象名按字面子串搜索，最多 128 个字符，忽略 ASCII 字母大小写。大范围的关键词搜索可能扫描可见历史，建议按需请求。
+
+返回 `items` 与 `more`，按消息 ID 降序，每页最多 30 条。下一页传 `before` 为上一页最后一项的 ID。每项有 `id, sender, name, text, time, filename, server, community, target, source, unread`。正文预览最多 240 字符。社区消息的 `server` 为社区 ID，`target` 为频道 ID。私信的 `server` 为 0，`target` 为对方 ID。`source` 是频道名或好友名。查询不推进已读位置，附件仍需单独调用 `download`。
+
+当 `hello.threads` 为真时，`messages` 每项的 `reply_count` 表示直接回复数。传 `thread` 指定当前对话中的起始消息 ID，返回该消息与沿引用关系能到达的所有后续回复。结果沿用原分页与筛选规则，不能同时指定 `around`。起始消息不存在时返回空列表。通过 `send.reply_to` 继续讨论，无需另建频道。
 
 ## 语音与屏幕共享
 
@@ -176,5 +252,16 @@ TLS 模式使用 `rtc_join` 返回的 `relay_ticket` 建立两个独立 TLS 流�
 握手结果的首字节为 0 至 3 时直接表示成员编号。编号从 4 开始使用前缀 255，随后附带 8 字节无符号大端编号。错误码 4 和 6 分别表示房间不存在和服务端繁忙。成功后紧跟 16 字节房间码。后续消息包含 1 字节类型、1 字节编号和 4 字节大端载荷长度。若编号字节为 255，则在长度与载荷之间附加 8 字节大端编号，载荷长度不含此字段。旧客户端只支持 0 至 3 号成员，请让所有参与者使用新版客户端。
 
 ## 验证
+
+可运行 `cargo build --locked --release -p fourdm-server` 后，在仓库根目录执行以下命令测量收件箱和私信查询。脚本会用临时数据库生成 10 万条频道消息和 10 万条私信，核对结果顺序及分页标志，输出预热后 9 次本机请求耗时的中位数。可在命令末尾追加另一份服务端程序的路径作对比。
+
+```powershell
+$env:PYTHONPATH = "extensions/examples"
+python server/tests/inbox_bench.py target/release/4dm-server.exe
+```
+
+服务端首次打开旧数据库时会为私信创建双向会话索引。历史记录较多时，这一步需要额外的启动时间和磁盘空间。
+
+网页端到端测试见 `server/tests/browser.cjs`。使用 Node.js 和可通过 `NODE_PATH` 加载的 playwright-core，设置 `CHROMIUM` 为本机 Chrome 或 Edge 路径后运行 `node server/tests/browser.cjs target/debug/4dm-server`，Windows 可在末尾加 `.exe`。测试使用独立内存库、两个浏览器上下文、模拟采集设备和手机尺寸视口。容器测试见 `server/tests/container_smoke.py`，只在专用测试卷执行。
 
 在仓库根目录运行 `cargo test --locked -p fourdm-server`。测试通过回环地址和临时数据库验证 API，覆盖六人语音频道的加入、互发信令、退出重连以及 17 人临时房间的名单同步和编号复用。测试不修改运行中的服务端数据，也不会调用麦克风或截取屏幕。

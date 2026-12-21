@@ -46,6 +46,7 @@ class FourDmBot:
         if not 0 < len(data) <= MAX_BYTES:
             raise FourDmError("请求超出 12 MiB 限制")
         raw = socket.create_connection(self.address, timeout=15)
+        raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         with (self.tls.wrap_socket(raw, server_hostname=self.address[0]) if self.tls else raw) as stream:
             stream.sendall(b"ECH2\x03")
             if read_exact(stream, 4) != b"ECH2":

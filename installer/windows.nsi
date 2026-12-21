@@ -3,7 +3,11 @@ RequestExecutionLevel user
 ManifestDPIAware true
 SetCompressor zlib
 Name "4dm"
+!ifdef LITE
+OutFile "${SOURCE}\4dm-Setup-x64-Lite.exe"
+!else
 OutFile "${SOURCE}\4dm-Setup-x64.exe"
+!endif
 InstallDir "$LOCALAPPDATA\Programs\4dm"
 BrandingText "4dm  ${VERSION}"
 VIProductVersion "${VERSION}.0"
@@ -56,6 +60,7 @@ Section
   File "${SOURCE}\LICENSE"
   File "${SOURCE}\LICENSE-LUCIDE"
   File "${SOURCE}\native-audio\LICENSE-AUDIO"
+!ifndef LITE
   SetOutPath "$INSTDIR\ffmpeg"
   File "${SOURCE}\ffmpeg\LICENSE"
   File "${SOURCE}\ffmpeg\configure-flags.txt"
@@ -65,6 +70,7 @@ Section
   File "${SOURCE}\ffmpeg\ffmpeg-9.1.tar.xz.asc"
   SetOutPath "$INSTDIR\ffmpeg\bin"
   File "${SOURCE}\ffmpeg\bin\ffmpeg.exe"
+!endif
   SetOutPath "$INSTDIR"
   File "${SOURCE}\4dm.exe"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -100,6 +106,7 @@ Section "Uninstall"
   Delete "$DESKTOP\4dm.lnk"
   DeleteRegKey HKCU "${UNKEY}"
   files:
+!ifndef LITE
   Delete "$INSTDIR\ffmpeg\bin\ffmpeg.exe"
   RMDir "$INSTDIR\ffmpeg\bin"
   Delete "$INSTDIR\ffmpeg\LICENSE"
@@ -109,6 +116,7 @@ Section "Uninstall"
   Delete "$INSTDIR\ffmpeg\ffmpeg-9.1.tar.xz"
   Delete "$INSTDIR\ffmpeg\ffmpeg-9.1.tar.xz.asc"
   RMDir "$INSTDIR\ffmpeg"
+!endif
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\LICENSE-LUCIDE"
   Delete "$INSTDIR\LICENSE-AUDIO"

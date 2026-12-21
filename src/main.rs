@@ -575,6 +575,25 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+                };
+                let mut enabled = 1i32;
+                // SPI_GETCLIENTAREAANIMATION writes one Windows BOOL to pvParam.
+                let read = unsafe {
+                    SystemParametersInfoW(
+                        SPI_GETCLIENTAREAANIMATION,
+                        0,
+                        (&raw mut enabled).cast(),
+                        0,
+                    )
+                };
+                if read != 0 {
+                    cx.set_reduce_motion(enabled == 0);
+                }
+            }
             Theme::change(ThemeMode::Dark, None, cx);
             cx.on_window_closed(|cx, _| cx.quit()).detach();
             let preferred = size(px(1340.), px(840.));

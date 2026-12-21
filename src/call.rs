@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread,
@@ -330,9 +330,69 @@ impl Drop for Job {
 
 fn apply_levels(audio: &mut Audio, sound: &Sound) {
     let [mic, output, system] = sound.volumes;
+    audio.voice_effect(sound.effect());
     audio.volumes(mic, output, system);
     let [ns, aec, agc] = sound.effects;
     audio.processing(ns, aec, agc, sound.ai);
+}
+/// Private Opus round trip. This worker owns no session, socket or file.
+pub fn preview(sound: Sound, phase: Arc<AtomicU8>) -> Result<(), String> {
+    let cancelled = || phase.load(Ordering::Acquire) == 0;
+    if cancelled() {
+        return Ok(());
+    }
+    let mut audio = Audio::new_with_output(sound.output.as_deref())?;
+    audio.select_input(sound.input.as_deref())?;
+    apply_levels(&mut audio, &sound);
+    if cancelled() {
+        return Ok(());
+    }
+    audio.mic(true)?;
+    if phase
+        .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(());
+    }
+    let start = Instant::now();
+    let mut packets = Vec::with_capacity(150);
+    while !cancelled() && start.elapsed() < Duration::from_secs(3) {
+        if let Some(e) = audio.take_error() {
+            return Err(e);
+        }
+        while let Some(p) = audio.poll() {
+            packets.push(p);
+        }
+        thread::sleep(Duration::from_millis(4));
+    }
+    audio.mic(false)?;
+    if phase
+        .compare_exchange(2, 3, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(());
+    }
+    if packets.is_empty() {
+        return Err("没有收到麦克风数据，请检查输入设备".into());
+    }
+    let start = Instant::now();
+    for (i, packet) in packets.iter().enumerate() {
+        if cancelled() {
+            return Ok(());
+        }
+        if let Some(e) = audio.take_error() {
+            return Err(e);
+        }
+        audio.receive(1, packet);
+        thread::sleep(Duration::from_millis(20 * (i + 1) as u64).saturating_sub(start.elapsed()));
+    }
+    for _ in 0..12 {
+        if cancelled() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
 }
 impl Job {
     fn note(&self, n: impl Into<String>) {

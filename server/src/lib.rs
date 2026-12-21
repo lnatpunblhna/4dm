@@ -3,6 +3,7 @@ pub mod api;
 pub mod protocol;
 mod secure;
 pub mod social;
+mod web;
 use protocol::*;
 use social::Social;
 use std::{

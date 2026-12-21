@@ -1,0 +1,22 @@
+services:
+  server:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    command: ["--web", "0.0.0.0:8787"]
+    ports:
+      - "127.0.0.1:47830:47830/tcp"
+      - "127.0.0.1:8787:8787/tcp"
+    volumes:
+      - data:/data
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  data:

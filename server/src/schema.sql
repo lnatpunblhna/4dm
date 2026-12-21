@@ -59,6 +59,22 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS channel_history ON messages(channel,id);
 CREATE INDEX IF NOT EXISTS dm_history ON messages(sender,recipient,id);
+-- Keep both directions in chronological order for history and context pages.
+-- Directional reads (e.g. unread counts) still use dm_history.
+CREATE INDEX IF NOT EXISTS dm_conversation ON messages(min(sender,recipient),max(sender,recipient),id)
+    WHERE recipient IS NOT NULL;
+-- A lost acknowledgement can be retried even after a server restart.
+-- Keep a short-lived tombstone on deletion so retries never recreate a post.
+CREATE TABLE IF NOT EXISTS send_receipts (
+    sender INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
+    nonce BLOB NOT NULL,
+    fingerprint BLOB NOT NULL,
+    message INTEGER REFERENCES messages ON DELETE SET NULL,
+    expires INTEGER NOT NULL DEFAULT(unixepoch()+86400),
+    PRIMARY KEY(sender,nonce)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS receipt_expiry ON send_receipts(expires);
+CREATE INDEX IF NOT EXISTS receipt_message ON send_receipts(message);
 -- Store only the reference. Edits and deletions must also affect quotations.
 CREATE TABLE IF NOT EXISTS message_replies (
     message INTEGER PRIMARY KEY REFERENCES messages ON DELETE CASCADE,
@@ -101,6 +117,7 @@ CREATE INDEX IF NOT EXISTS bookmarks_by_message ON bookmarks(message);
 CREATE TABLE IF NOT EXISTS message_pins (
     message INTEGER PRIMARY KEY REFERENCES messages ON DELETE CASCADE
 );
+CREATE INDEX IF NOT EXISTS inbox_files ON messages(id) WHERE filename IS NOT NULL;
 CREATE INDEX IF NOT EXISTS channel_files ON messages(channel,id) WHERE filename IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS avatars (

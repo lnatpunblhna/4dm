@@ -1,0 +1,238 @@
+// All operations run against the community captured when the dialog opened.
+// Server-side role checks remain authoritative if membership changes mid-edit.
+export function community({ el, row, action, textBtn, api, modal, close, notice, refreshNav, personAction }) {
+  const permissions = [
+    "发言和编辑",
+    "上传附件",
+    "表情回应",
+    "加入通话",
+    "查看邀请码",
+    "置顶消息",
+    "删除他人消息",
+    "管理频道",
+    "轮换邀请码",
+    "移出普通成员",
+  ];
+  async function apply(op, params) {
+    await api(op, params);
+    close();
+    await refreshNav();
+    notice("已更新");
+  }
+  function confirm(title, desc, op, params) {
+    modal(
+      title,
+      el("p", "", desc),
+      textBtn(
+        "确认" + title,
+        async (e) => {
+          e.currentTarget.disabled = true;
+          try {
+            await apply(op, params);
+          } catch (error) {
+            confirm(title, desc, op, params);
+            throw error;
+          }
+        },
+        "danger",
+      ),
+    );
+  }
+  function edit(server, g = { id: 0, name: "", permissions: 31 }) {
+    const name = el("input");
+    name.maxLength = 24;
+    name.required = true;
+    name.placeholder = "身份组名称";
+    name.value = g.name;
+    name.setAttribute("aria-label", "身份组名称");
+    const checks = permissions.map((title, i) => {
+      const input = el("input");
+      input.type = "checkbox";
+      input.checked = !!(g.permissions & (1 << i));
+      return el("label", "", input, title);
+    });
+    const box = (i) => checks[i].firstChild;
+    for (const [parent, dependent] of [
+      [0, 1],
+      [4, 8],
+    ]) {
+      box(parent).onchange = () => {
+        if (!box(parent).checked) box(dependent).checked = false;
+      };
+      box(dependent).onchange = () => {
+        if (box(dependent).checked) box(parent).checked = true;
+      };
+    }
+    const save = el("button", "primary", "保存身份组");
+    const form = el("form", "", name, el("div", "permissions", ...checks), save);
+    form.onsubmit = action(async (e) => {
+      e.preventDefault();
+      save.disabled = true;
+      try {
+        await apply("save_group", {
+          server,
+          id: g.id,
+          name: name.value,
+          permissions: checks.reduce((n, _, i) => (box(i).checked ? n | (1 << i) : n), 0),
+        });
+      } finally {
+        save.disabled = false;
+      }
+    });
+    modal(g.id ? "编辑身份组" : "创建身份组", form);
+    if (g.id)
+      form.after(
+        textBtn(
+          "删除身份组",
+          () =>
+            confirm("删除身份组", g.name + " 的成员将恢复普通权限。", "delete_group", { server, id: g.id }),
+          "danger",
+        ),
+      );
+    name.focus();
+  }
+  function manage(s, groups, channels) {
+    const server = s.id,
+      nodes = [];
+    if (s.role === "owner") {
+      nodes.push(
+        el("div", "heading", "身份组"),
+        row("创建身份组", "add", () => edit(server)),
+        ...groups.map((g) => row(g.name, "shield", () => edit(server, g))),
+        el("p", "", "点成员列表中的名字，可以分配身份组。"),
+      );
+    }
+    if (s.permissions & 256)
+      nodes.push(
+        row("更换邀请码", "invite", () =>
+          confirm("更换邀请码", "旧邀请码和网页邀请链接会立即失效。", "rotate_invite", { server }),
+        ),
+      );
+    if (s.permissions & 128 && channels.length)
+      nodes.push(
+        row("管理频道", "hash", () =>
+          modal(
+            "删除频道",
+            ...channels.map((c) =>
+              row(c.name, c.kind === "voice" ? "voice" : "hash", () =>
+                confirm("删除频道", "将永久删除「" + c.name + "」中的消息及附件。", "delete_channel", {
+                  server,
+                  channel: c.id,
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+    if (s.role !== "owner")
+      nodes.push(
+        row("退出社区", "exit", () =>
+          confirm("退出社区", "退出「" + s.name + "」后需要邀请码才能重新加入。", "leave_server", { server }),
+        ),
+      );
+    modal(s.name, ...nodes);
+  }
+  function member(s, m, groups, friends) {
+    const params = { server: s.id, user: m.id },
+      peer = friends.find((f) => f.id === m.id);
+    const nodes = [
+      row(peer ? (peer.status === "friend" ? "发送私信" : "好友申请") : "添加好友", "chat", () =>
+        personAction(m),
+      ),
+    ];
+    if (s.role === "owner" && m.role !== "owner") {
+      if (m.role === "member")
+        nodes.push(
+          row("分配身份组", "shield", () =>
+            modal(
+              "分配身份组给 " + m.name,
+              ...[{ id: 0, name: "普通成员" }, ...groups].map((g) =>
+                row(
+                  g.name,
+                  "shield",
+                  () => apply("assign_group", { ...params, id: g.id }),
+                  g.id === (m.group || 0),
+                ),
+              ),
+            ),
+          ),
+        );
+      const admin = m.role === "admin";
+      const title = admin ? "撤销管理员" : "设为管理员";
+      nodes.push(
+        row(title, "people", () =>
+          confirm(
+            title,
+            admin ? m.name + " 将恢复普通成员权限。" : m.name + " 将拥有管理权限，原自定义身份组会清除。",
+            "set_role",
+            { ...params, role: admin ? "member" : "admin" },
+          ),
+        ),
+      );
+    }
+    if (
+      s.role === "owner" ||
+      (m.role === "member" && (s.role === "admin" || (s.permissions & 512 && !m.group)))
+    )
+      nodes.push(
+        row("移出社区", "exit", () =>
+          confirm("移出社区", "将 " + m.name + " 移出「" + s.name + "」。", "kick", params),
+        ),
+      );
+    modal(m.name, ...nodes);
+  }
+  function unfriend(person) {
+    confirm("移除好友", "与 " + person.name + " 的通话会结束，私信暂不可访问。", "remove_friend", {
+      user: person.id,
+    });
+  }
+  function avatar(me) {
+    const choose = el("input"),
+      canvas = el("canvas");
+    choose.type = "file";
+    choose.accept = "image/png,image/jpeg";
+    choose.setAttribute("aria-label", "选择头像");
+    canvas.width = canvas.height = 96;
+    canvas.hidden = true;
+    const ctx = canvas.getContext("2d");
+    async function upload(pixels) {
+      await apply("set_avatar", { pixels });
+    }
+    const save = textBtn(
+      "保存头像",
+      () => upload(btoa(String.fromCharCode(...ctx.getImageData(0, 0, 96, 96).data))),
+      "primary",
+    );
+    save.disabled = true;
+    choose.onchange = action(async () => {
+      save.disabled = true;
+      canvas.hidden = true;
+      const file = choose.files[0];
+      if (!file) return;
+      if (file.size > 8 * 1024 * 1024 || !["image/png", "image/jpeg"].includes(file.type))
+        throw Error("请选择不超过 8 MiB 的 PNG 或 JPEG");
+      const bitmap = await createImageBitmap(file);
+      try {
+        if (choose.files[0] !== file) return;
+        const w = bitmap.width,
+          h = bitmap.height,
+          size = Math.min(w, h);
+        ctx.clearRect(0, 0, 96, 96);
+        ctx.drawImage(bitmap, (w - size) / 2, (h - size) / 2, size, size, 0, 0, 96, 96);
+        save.disabled = false;
+        canvas.hidden = false;
+      } finally {
+        bitmap.close();
+      }
+    });
+    modal(
+      "更换头像",
+      el("p", "", "PNG 或 JPEG，最大 8 MiB。将居中裁剪为正方形。"),
+      choose,
+      canvas,
+      save,
+      ...(me.avatar ? [textBtn("恢复默认头像", () => upload(null))] : []),
+    );
+  }
+  return { manage, member, unfriend, avatar };
+}

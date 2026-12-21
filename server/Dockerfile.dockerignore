@@ -1,0 +1,12 @@
+**
+!Cargo.toml
+!Cargo.lock
+!extensions/Cargo.toml
+!native-audio/Cargo.toml
+!native-rtc/Cargo.toml
+!native-screen/Cargo.toml
+!server/Cargo.toml
+!server/src/*.rs
+!server/src/schema.sql
+!server/src/social/*.rs
+!server/src/web/*

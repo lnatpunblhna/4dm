@@ -16,6 +16,9 @@ fn default_database(dir: &Path) -> io::Result<PathBuf> {
 
 fn main() -> io::Result<()> {
     let mut addr = None;
+    let mut web = None;
+    let mut origin = None;
+    let mut ice = None;
     let mut db = None;
     let mut registration = true;
     let (mut cert, mut key) = (None, None);
@@ -24,11 +27,18 @@ fn main() -> io::Result<()> {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "4dm-server [IP:PORT] [--db FILE] [--no-register] [--tls-cert chain.pem --tls-key key.pem]  (default 127.0.0.1:47830, 4dm.sqlite3)"
+                    "4dm-server [IP:PORT] [--web IP:PORT [--web-origin https://HOST] [--web-ice FILE]] [--db FILE] [--no-register] [--tls-cert chain.pem --tls-key key.pem]  (default 127.0.0.1:47830, 4dm.sqlite3)"
                 );
                 return Ok(());
             }
             "--no-register" => registration = false,
+            "--web" => web = Some(args.next().ok_or(io::ErrorKind::InvalidInput)?),
+            "--web-ice" => {
+                ice = Some(PathBuf::from(
+                    args.next().ok_or(io::ErrorKind::InvalidInput)?,
+                ))
+            }
+            "--web-origin" => origin = Some(args.next().ok_or(io::ErrorKind::InvalidInput)?),
             "--tls-cert" | "--tls-key" => {
                 let value = PathBuf::from(args.next().ok_or(io::ErrorKind::InvalidInput)?);
                 if arg == "--tls-cert" {
@@ -76,6 +86,14 @@ fn main() -> io::Result<()> {
         listener.local_addr()?,
         db.display()
     );
+    if let Some(bind) = web {
+        server.start_web_with_ice(TcpListener::bind(bind)?, origin, ice.as_deref())?;
+    } else if origin.is_some() || ice.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--web-origin and --web-ice require --web",
+        ));
+    }
     server.run(listener)
 }
 

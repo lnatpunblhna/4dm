@@ -57,8 +57,8 @@ impl Desk {
             tools = tools.child(
                 tool(filter.key(), filter.icon(), filter.label())
                     .when(active, |b| b.bg(rgb(0x336253)))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.browse(String::new(), (!active).then_some(filter), cx);
+                    .on_click(cx.listener(move |s, _, win, cx| {
+                        s.browse(String::new(), (!active).then_some(filter), win, cx);
                     })),
             );
         }

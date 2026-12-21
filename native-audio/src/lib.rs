@@ -1,9 +1,11 @@
 //! 4dm's native voice engine. The wire format is one raw 20 ms Opus packet,
 //! 48 kHz mono. The caller owns signaling and the transport.
+mod effects;
 use cpal::{
     Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+pub use effects::Effect;
 use opus1::{Application, Bitrate, Channels, OpusDecoder, OpusEncoder, SampleRate, Signal};
 use sonora::{AudioProcessing, Config, StreamConfig as DspStream, config::GainController2};
 use std::{
@@ -11,7 +13,7 @@ use std::{
     num::NonZeroU32,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     time::{Duration, Instant},
@@ -249,6 +251,8 @@ struct Voice {
     flags: u8,
     packet: [f32; SAMPLES],
     half: usize,
+    effect: Effect,
+    processor: effects::Processor,
     gain: Arc<AtomicU8>,
 }
 impl Voice {
@@ -270,6 +274,8 @@ impl Voice {
             flags,
             packet: [0.; SAMPLES],
             half: 0,
+            effect: Effect::default(),
+            processor: effects::Processor::default(),
             gain,
         })
     }
@@ -316,6 +322,14 @@ impl Voice {
         // Apply the user's slider after AGC so automatic processing cannot
         // undo attenuation or restore a microphone set to zero.
         let gain = scale(self.gain.load(Ordering::Relaxed));
+        self.processor.process(
+            &mut self.packet,
+            if gain == 0. {
+                Effect::default()
+            } else {
+                self.effect
+            },
+        );
         for x in &mut self.packet {
             *x = (*x * gain).clamp(-1., 1.);
         }
@@ -574,6 +588,7 @@ pub struct Audio {
     scan_failed: bool,
     gain: Arc<AtomicU8>,
     flags: Arc<AtomicU8>,
+    effect: Arc<AtomicU32>,
     deaf: bool,
     played: Played,
     decoders: HashMap<i64, OpusDecoder>,
@@ -611,6 +626,7 @@ impl Audio {
             output: Selection::new(output),
             scan_failed: false,
             gain: Arc::new(AtomicU8::new(100)),
+            effect: Arc::new(AtomicU32::new(0)),
             flags: Arc::new(AtomicU8::new(NOISE | ECHO | GAIN)),
             deaf: false,
             played,
@@ -692,6 +708,10 @@ impl Audio {
     }
 
     /// All three controls are linear 0–200 percent, unity at 100.
+    /// Publish one coherent snapshot to the microphone worker, without opening devices.
+    pub fn voice_effect(&self, effect: Effect) {
+        self.effect.store(effect.pack(), Ordering::Relaxed);
+    }
     pub fn volumes(&mut self, mic: u16, output: u16, system: u16) {
         self.gain.store(percent(mic), Ordering::Relaxed);
         self.played.lock().unwrap().volumes(output, system);
@@ -776,6 +796,7 @@ impl Audio {
         let (encoded, packets) = mpsc::sync_channel(5);
         let (ready, init) = mpsc::sync_channel(1);
         let flags = self.flags.clone();
+        let effect = self.effect.clone();
         let gain = self.gain.clone();
         let played = self.played.clone();
         played.lock().unwrap().reference.clear();
@@ -795,6 +816,7 @@ impl Audio {
                 }
                 while let Ok((block, capture_ms, when)) = rx.recv() {
                     let (render, output_ms) = played.lock().unwrap().render_reference();
+                    dsp.effect = Effect::unpack(effect.load(Ordering::Relaxed));
                     let delay = output_ms + capture_ms + when.elapsed().as_millis() as i32;
                     if let Some((packet, speaking)) =
                         dsp.process(&block, &render, delay, flags.load(Ordering::Relaxed))
@@ -1145,6 +1167,49 @@ mod tests {
         let crossings = all.windows(2).filter(|p| p[0] < 0. && p[1] >= 0.).count();
         assert!((390..=415).contains(&crossings), "{crossings}");
         assert!(energy(&all) > 0.01);
+    }
+    #[test]
+    fn changing_pitch_survives_opus_and_zero_gain_discards_tails() {
+        let mut engine = Audio::detached(None, None);
+        let mut voice = Voice::new(0, engine.gain.clone()).unwrap();
+        let mut decoder = OpusDecoder::new(SampleRate::Hz48000, Channels::Mono).unwrap();
+        for (step, hz) in [(0, 220), (-12, 110), (12, 440), (0, 220)] {
+            engine.voice_effect(Effect::new(0, step, 100));
+            let mut pcm = Vec::new();
+            for i in 0..100 {
+                voice.effect = Effect::unpack(engine.effect.load(Ordering::Relaxed));
+                if let Some((packet, _)) = voice.process(&tone(i * BLOCK, 220.), &[0.; BLOCK], 0, 0)
+                {
+                    let mut out = [0.; SAMPLES];
+                    assert_eq!(decoder.decode(&packet, SAMPLES, &mut out).unwrap(), SAMPLES);
+                    pcm.extend(out);
+                }
+            }
+            assert_eq!(pcm.len(), 48000);
+            let crossings = pcm[4800..]
+                .windows(2)
+                .filter(|p| p[0] < 0. && p[1] >= 0.)
+                .count();
+            assert!(
+                (crossings as f32 / 0.9 - hz as f32).abs() < 5.,
+                "{step} semitones: {crossings} crossings"
+            );
+        }
+        voice.effect = Effect::new(5, 3, 100);
+        for i in 0..16 {
+            voice.process(&tone(i * BLOCK, 220.), &[0.; BLOCK], 0, 0);
+        }
+        engine.volumes(0, 100, 100);
+        for i in 0..2 {
+            voice.process(&tone(i * BLOCK, 220.), &[0.; BLOCK], 0, 0);
+        }
+        assert_eq!(voice.packet, [0.; SAMPLES]);
+        engine.volumes(100, 100, 100);
+        for _ in 0..24 {
+            voice.process(&[0.; BLOCK], &[0.; BLOCK], 0, 0);
+            assert_eq!(voice.packet, [0.; SAMPLES]);
+        }
+        assert!(!engine.mic_enabled() && !engine.system_enabled());
     }
     #[test]
     fn input_conversion_has_no_cumulative_clock_drift() {

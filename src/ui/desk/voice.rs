@@ -573,6 +573,9 @@ impl Desk {
                             .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Sharing, w, cx))),
                     )
                 })
+                .when(c.expanded || !self.show_chat || width >= 1210., |r| {
+                    r.child(self.studio_button("live-studio", cx))
+                })
                 .child(
                     tool("sound-settings", "settings", "音频设置")
                         .size(px(45.))

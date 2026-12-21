@@ -1,0 +1,41 @@
+name: 4dm
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Test native audio, screen and WebRTC components
+        shell: pwsh
+        run: |
+          foreach ($component in "native-audio", "native-screen", "native-rtc") {
+            cargo test --locked --manifest-path "$component/Cargo.toml"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked -p fourdm-server
+      - name: Test browser chat and calls with simulated devices
+        run: |
+          npm install --prefix "$RUNNER_TEMP/web-test" --ignore-scripts playwright-core@1.66.1
+          export NODE_PATH="$RUNNER_TEMP/web-test/node_modules"
+          export CHROMIUM="$(command -v google-chrome)"
+          node server/tests/browser.cjs target/debug/4dm-server
+      - run: docker compose up -d --build
+      - name: Check protocol and storage after restart
+        run: |
+          export PYTHONPATH=extensions/examples
+          python3 server/tests/container_smoke.py setup
+          docker compose restart server
+          python3 server/tests/container_smoke.py verify
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down

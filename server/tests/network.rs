@@ -973,3 +973,293 @@ fn scoped_permissions_persist_and_revoke_active_voice() {
     s.ok(&guest, send);
     s.ok(&guest, join);
 }
+
+#[test]
+fn inbox_search_respects_memberships_friendships_and_read_positions() {
+    let db = Database::new();
+    let s = Running::start(&db.0);
+    let a = s.register("Amber");
+    let b = s.register("Blue");
+    let c = s.register("Cyan");
+    let group = s.ok(&a, json!({"op":"create_server","name":"开源社区"}));
+    let server = &group["id"];
+    let channel = s.ok(&a, json!({"op":"channels","server":server}))["items"][0]["id"].clone();
+    s.ok(&b, json!({"op":"join_server","invite":group["invite"]}));
+    let root = s.ok(&b, json!({"op":"send","channel":channel,"text":"hello"}));
+    let reply = s.ok(
+        &a,
+        json!({"op":"send","channel":channel,"text":"100%_好","reply_to":root["id"]}),
+    );
+    s.ok(
+        &a,
+        json!({"op":"set_pin","channel":channel,"id":reply["id"],"active":true}),
+    );
+    s.ok(
+        &b,
+        json!({"op":"set_bookmark","channel":channel,"id":reply["id"],"active":true}),
+    );
+    for peer in [&b, &c] {
+        s.ok(&a, json!({"op":"add_friend","name":peer["name"]}));
+        s.ok(peer, json!({"op":"accept_friend","user":a["id"]}));
+        s.ok(
+            &a,
+            json!({"op":"send","user":peer["id"],"filename":"plan.TXT","data":"MQ=="}),
+        );
+    }
+    let sent = s.ok(&b, json!({"op":"send","user":a["id"],"text":"收到"}));
+    let hits = |actor: &Value, filter: &str, query: &str| {
+        s.ok(actor, json!({"op":"inbox","filter":filter,"query":query}))["items"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(hits(&b, "all", "").len(), 4);
+    assert_eq!(hits(&b, "all", "开源").len(), 2);
+    assert_eq!(hits(&b, "all", "%_")[0]["id"], reply["id"]);
+    assert_eq!(hits(&b, "replies", "")[0]["id"], reply["id"]);
+    assert_eq!(hits(&b, "pinned", "")[0]["server"], *server);
+    assert_eq!(hits(&b, "saved", "")[0]["source"], "综合讨论");
+    assert!(hits(&a, "saved", "").is_empty());
+    assert_eq!(hits(&b, "all", "")[0]["id"], sent["id"]);
+    let files = hits(&b, "files", "PLAN.txt");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["target"], a["id"]);
+    assert!(files[0].get("data").is_none());
+    assert_eq!(hits(&c, "all", "").len(), 1);
+    assert_eq!(hits(&b, "unread", "").len(), 2);
+    s.ok(
+        &b,
+        json!({"op":"mark_read","channel":channel,"id":reply["id"]}),
+    );
+    assert_eq!(hits(&b, "unread", "").len(), 1);
+    s.ok(&a, json!({"op":"kick","server":server,"user":b["id"]}));
+    assert!(hits(&b, "saved", "").is_empty());
+    s.ok(&a, json!({"op":"remove_friend","user":b["id"]}));
+    assert!(hits(&b, "all", "").is_empty());
+    for bad in [
+        json!({"filter":"unknown"}),
+        json!({"query":"a".repeat(129)}),
+        json!({"before":0}),
+    ] {
+        let mut req = bad;
+        req["op"] = json!("inbox");
+        s.deny(&b, req);
+    }
+}
+
+#[test]
+fn inbox_limits_matching_rows_and_merges_interleaved_histories() {
+    let db = Database::new();
+    let s = Running::start(&db.0);
+    let a = s.register("Reader");
+    let b = s.register("Writer");
+    let group = s.ok(&a, json!({"op":"create_server","name":"Team"}));
+    s.ok(&b, json!({"op":"join_server","invite":group["invite"]}));
+    s.ok(&a, json!({"op":"add_friend","name":b["name"]}));
+    s.ok(&b, json!({"op":"accept_friend","user":a["id"]}));
+    let channels = s.ok(&a, json!({"op":"channels","server":group["id"]}));
+    let ch = &channels["items"][0]["id"];
+    let first = s.ok(&b, json!({"op":"send","channel":ch,"text":"needle"}));
+    let dm = s.ok(&b, json!({"op":"send","user":a["id"],"text":"needle"}));
+    let mut expected = vec![first["id"].clone(), dm["id"].clone()];
+    for _ in 0..16 {
+        for req in [
+            json!({"op":"send","channel":ch,"text":"match"}),
+            json!({"op":"send","user":a["id"],"text":"match"}),
+        ] {
+            expected.push(s.ok(&b, req)["id"].clone());
+        }
+    }
+    // Push both incoming histories beyond a page of newer outgoing messages.
+    for _ in 0..32 {
+        s.ok(&a, json!({"op":"send","channel":ch,"text":"mine"}));
+        s.ok(&a, json!({"op":"send","user":b["id"],"text":"mine"}));
+    }
+    let ids = |result: &Value| {
+        result["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    let rare = s.ok(&a, json!({"op":"inbox","query":"NEEDLE"}));
+    assert_eq!(ids(&rare), [dm["id"].clone(), first["id"].clone()]);
+    expected.reverse();
+    for (filter, query) in [("unread", ""), ("all", "match"), ("unread", "writer")] {
+        let mut req = json!({"op":"inbox","filter":filter,"query":query});
+        let page = s.ok(&a, req.clone());
+        assert_eq!(ids(&page), expected[..30]);
+        assert_eq!(page["more"], true);
+        req["before"] = expected[29].clone();
+        let page = s.ok(&a, req);
+        assert_eq!(page["more"], false);
+        let end = if query == "match" { 32 } else { 34 };
+        assert_eq!(ids(&page), expected[30..end]);
+    }
+    let around = s.ok(
+        &a,
+        json!({"op":"messages","user":b["id"],"around":expected[0]}),
+    );
+    assert_eq!(around["items"].as_array().unwrap().len(), 21);
+    assert_eq!(around["items"][10]["id"], expected[0]);
+    assert_eq!(around["items"][11]["sender"], a["id"]);
+    let reverse = s.ok(
+        &b,
+        json!({"op":"messages","user":a["id"],"around":expected[0]}),
+    );
+    assert_eq!(ids(&around), ids(&reverse));
+}
+
+#[test]
+fn nested_threads_and_inbox_paging_keep_conversations_separate() {
+    let db = Database::new();
+    let s = Running::start(&db.0);
+    let a = s.register("Owner");
+    let group = s.ok(&a, json!({"op":"create_server","name":"Space"}));
+    let channels = s.ok(&a, json!({"op":"channels","server":group["id"]}));
+    let ch = &channels["items"][0]["id"];
+    let other = &channels["items"][1]["id"];
+    let send = |parent: &Value| {
+        s.ok(
+            &a,
+            json!({"op":"send","channel":ch,"text":"test","reply_to":parent}),
+        )["id"]
+            .clone()
+    };
+    let root = send(&Value::Null);
+    let first = send(&root);
+    let nested = send(&first);
+    for _ in 0..30 {
+        send(&Value::Null);
+    }
+    let page = s.ok(&a, json!({"op":"inbox"}));
+    assert_eq!(page["more"], true);
+    let next = s.ok(&a, json!({"op":"inbox","before":page["items"][29]["id"]}));
+    assert_eq!(next["more"], false);
+    assert_eq!(next["items"][0]["id"], nested);
+    let thread = |channel: &Value| {
+        s.ok(&a, json!({"op":"messages","channel":channel,"thread":root}))["items"].clone()
+    };
+    assert_eq!(thread(other), json!([]));
+    let items = thread(ch);
+    assert_eq!(items.as_array().unwrap().len(), 3);
+    assert_eq!(items[0]["reply_count"], 1);
+    assert_eq!(items[2]["id"], nested);
+    assert_eq!(
+        s.ok(
+            &a,
+            json!({"op":"messages","channel":ch,"thread":root,"before":first})
+        )["items"],
+        json!([items[0]])
+    );
+    s.deny(
+        &a,
+        json!({"op":"messages","channel":ch,"thread":root,"around":first}),
+    );
+    s.ok(&a, json!({"op":"delete_message","id":first}));
+    assert_eq!(thread(ch).as_array().unwrap().len(), 1);
+    s.ok(&a, json!({"op":"delete_message","id":root}));
+    assert_eq!(thread(ch), json!([]));
+}
+
+#[test]
+fn sends_are_deduplicated_across_connections_and_restarts() {
+    let db = Database::new();
+    let s = Running::start(&db.0);
+    let a = s.register("sender");
+    let b = s.register("member");
+    let server = s.ok(&a, json!({"op":"create_server","name":"retry"}));
+    s.ok(&b, json!({"op":"join_server","invite":server["invite"]}));
+    let channels = s.ok(&a, json!({"op":"channels","server":server["id"]}));
+    let ch = &channels["items"][0]["id"];
+    let mut send = json!({"op":"send","channel":ch,"text":"one","nonce":uuid::Uuid::new_v4().to_string(),"filename":"a.txt","data":"YQ=="});
+    let mid = thread::scope(|scope| {
+        let tasks: Vec<_> = (0..5)
+            .map(|_| scope.spawn(|| s.ok(&b, send.clone())))
+            .collect();
+        let results: Vec<_> = tasks.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|r| r["duplicate"] == true).count(), 4);
+        assert!(results.iter().all(|r| r["id"] == results[0]["id"]));
+        results[0]["id"].clone()
+    });
+    assert_eq!(
+        s.ok(&a, json!({"op":"messages","channel":ch}))["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_ne!(s.ok(&a, send.clone())["id"], mid);
+    s.ok(
+        &b,
+        json!({"op":"edit_message","channel":ch,"id":mid,"text":"two"}),
+    );
+    drop(s);
+    let s = Running::start(&db.0);
+    assert_eq!(s.ok(&b, send.clone())["id"], mid);
+    for (k, v) in [
+        ("channel", channels["items"][1]["id"].clone()),
+        ("data", json!("Yg==")),
+        ("text", json!("two")),
+        ("nonce", json!("invalid")),
+    ] {
+        let mut changed = send.clone();
+        changed[k] = v;
+        s.deny(&b, changed);
+    }
+    s.ok(&b, json!({"op":"delete_message","id":mid}));
+    s.deny(&b, send.clone());
+    send["nonce"] = json!(uuid::Uuid::new_v4().to_string());
+    s.ok(&b, send.clone());
+    s.ok(
+        &a,
+        json!({"op":"kick","server":server["id"],"user":b["id"]}),
+    );
+    s.deny(&b, send);
+}
+
+#[test]
+fn browser_and_native_friend_calls_are_independent_and_both_revoked() {
+    let db = Database::new();
+    let s = Running::start(&db.0);
+    let a = s.register("caller");
+    let b = s.register("callee");
+    let sa = "a".repeat(32);
+    let sb = "b".repeat(32);
+    let web = json!({"op":"web_join","user":b["id"],"session":sa});
+    s.deny(&a, web.clone());
+    s.ok(&a, json!({"op":"add_friend","name":"callee"}));
+    s.ok(&b, json!({"op":"accept_friend","user":a["id"]}));
+    s.ok(&a, web);
+    s.ok(&a, json!({"op":"rtc_join","user":b["id"],"session":sa}));
+    let f = s.ok(&b, json!({"op":"friends"}));
+    let friend = &f["items"][0];
+    let ring = &friend["web_incoming_call"];
+    assert!(ring.is_string() && friend["incoming_call"].is_string());
+    s.deny(
+        &b,
+        json!({"op":"web_join","user":a["id"],"session":sb,"answer":friend["incoming_call"]}),
+    );
+    let joined = s.ok(
+        &b,
+        json!({"op":"web_join","user":a["id"],"session":sb,"answer":ring}),
+    );
+    let generation = &joined["peers"][0]["generation"];
+    let mut signal = json!({"op":"web_signal","user":a["id"],"session":sb,"to":a["id"],"data":{"mic":true},"generation":"stale"});
+    s.deny(&b, signal.clone());
+    signal["generation"] = generation.clone();
+    s.ok(&b, signal);
+    let native_poll = json!({"op":"rtc_poll","user":b["id"],"session":sa});
+    let web_poll = json!({"op":"web_poll","user":b["id"],"session":sa});
+    assert_eq!(s.ok(&a, native_poll.clone())["signals"], json!([]));
+    assert_eq!(
+        s.ok(&a, web_poll.clone())["signals"][0]["data"]["mic"],
+        true
+    );
+    s.ok(&a, json!({"op":"remove_friend","user":b["id"]}));
+    s.ok(&a, json!({"op":"add_friend","name":"callee"}));
+    s.ok(&b, json!({"op":"accept_friend","user":a["id"]}));
+    s.deny(&a, web_poll);
+    s.deny(&a, native_poll);
+}
