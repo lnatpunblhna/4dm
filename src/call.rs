@@ -425,7 +425,7 @@ impl Job {
         let mut last_publish = Instant::now();
         let mut stamp = Instant::now();
         let mut frames = 0;
-        let h264 = fourdm_screen::h264_available();
+        let h264 = !cfg!(test) && fourdm_screen::h264_available();
 
         let mut previous = Vec::new();
         while !self.stop.load(Ordering::Acquire) {
@@ -436,11 +436,15 @@ impl Job {
                 }
                 if !current.ready {
                     current.ready = true;
-                    let mut engine =
-                        Audio::configured(sound.input.as_deref(), sound.output.as_deref());
-                    apply_levels(&mut engine, &sound);
-                    audio = Some(engine);
-                    scan = Instant::now();
+                    // Screen transport tests use synthetic peers and must not
+                    // open a real WASAPI endpoint on a headless Windows host.
+                    if !cfg!(test) {
+                        let mut engine =
+                            Audio::configured(sound.input.as_deref(), sound.output.as_deref());
+                        apply_levels(&mut engine, &sound);
+                        audio = Some(engine);
+                        scan = Instant::now();
+                    }
                     current.people.insert(
                         self.me,
                         Person {
@@ -962,6 +966,19 @@ mod tests {
             {
                 assert_eq!(state.source, None);
                 assert!(!state.mic && !state.system);
+                break;
+            }
+        }
+        // Wait for media cleanup before taking the test server down.
+        call.stop.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let update = call
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if let Update::Done(reason) = update {
+                assert_eq!(reason, "通话已结束");
                 break;
             }
         }
