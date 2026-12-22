@@ -204,6 +204,7 @@ pub struct Desk {
     address: Entity<InputState>,
     username: Entity<InputState>,
     password: Entity<InputState>,
+    remember: bool,
     arg: Entity<InputState>,
     draft: Entity<InputState>,
     shortcuts: FocusHandle,
@@ -225,7 +226,10 @@ pub struct Desk {
     password_fields: Option<[Entity<InputState>; 3]>,
     group_mask: i64,
     updates: updates::Updates,
-    registration: bool,
+    component: crate::ffmpeg::Download,
+    share_after_install: Option<Instant>,
+    // None until a compatible server has answered hello.
+    registration: Option<bool>,
     direct_calls: bool,
     retired: Vec<Picture>,
     modal: Option<Dialog>,
@@ -335,7 +339,11 @@ impl Desk {
             Plugins::default()
         });
         let mut s = Self {
-            page: Page::Address,
+            page: if settings::FIXED {
+                Page::Login
+            } else {
+                Page::Address
+            },
             station: Station::new(),
             motion: motion::Motion::default(),
             section: Section::Account,
@@ -346,6 +354,7 @@ impl Desk {
             address,
             username,
             password,
+            remember: true,
             arg,
             draft,
             shortcuts: cx.focus_handle(),
@@ -363,7 +372,9 @@ impl Desk {
             password_fields: None,
             group_mask: perm::MEMBER,
             updates: updates::Updates::new(),
-            registration: true,
+            component: Default::default(),
+            share_after_install: None,
+            registration: None,
             direct_calls: false,
             retired: vec![],
             modal: None,
@@ -386,7 +397,10 @@ impl Desk {
             system_audio: false,
             show_chat: true,
         };
-        if remembered {
+        if settings::FIXED {
+            focus(&s.username, win, cx);
+            s.authenticate(cx);
+        } else if remembered {
             s.authenticate(cx)
         } else {
             focus(&s.address, win, cx)
@@ -398,6 +412,12 @@ impl Desk {
         self.info_at = Instant::now();
     }
     fn tick(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if self.section != Section::Screen || self.modal != Some(Dialog::Settings) {
+            self.share_after_install = None;
+        } else if self.component.progress.is_some() {
+            cx.notify();
+        }
+        self.refresh_audio_panel(cx);
         if self.audio.studio.preview.is_some() {
             cx.notify();
         }
@@ -562,6 +582,7 @@ impl Desk {
         self.busy = true;
         self.error.clear();
         let op = st(&req, "op");
+        let resume = op == "hello" && self.remember && self.page != Page::Register;
         let client = self.client.clone();
         let file = if op == "send" {
             self.file.clone()
@@ -578,7 +599,13 @@ impl Desk {
                 req["filename"] = json!(file.file_name().unwrap_or_default().to_string_lossy());
                 req["data"] = json!(STANDARD.encode(data));
             }
-            client.rpc(req)
+            let reply = client.rpc(req)?;
+            let saved = if resume {
+                crate::session::resume(&client)
+            } else {
+                None
+            };
+            Ok((reply, saved))
         });
         cx.spawn(async move |weak, cx| {
             let reply = task.await;
@@ -586,7 +613,16 @@ impl Desk {
                 s.busy = false;
                 match reply {
                     Err(e) => s.error = e,
-                    Ok(v) => s.success(&op, v, cx),
+                    Ok((v, saved)) => {
+                        s.success(&op, v, cx);
+                        if let Some(user) = saved
+                            && s.page == Page::Login
+                            && s.registration.is_some()
+                            && s.remember
+                        {
+                            s.success("resume", user, cx);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -602,19 +638,20 @@ impl Desk {
         }
         self.modal = None;
         self.error.clear();
-        self.clear_inputs = matches!(
-            op,
-            "hello"
-                | "login"
-                | "register"
-                | "send"
-                | "create_server"
-                | "join_server"
-                | "create_channel"
-                | "leave_server"
-                | "delete_channel"
-                | "remove_friend"
-        );
+        self.clear_inputs = (op == "hello" && self.page == Page::Address)
+            || matches!(
+                op,
+                "login"
+                    | "resume"
+                    | "register"
+                    | "send"
+                    | "create_server"
+                    | "join_server"
+                    | "create_channel"
+                    | "leave_server"
+                    | "delete_channel"
+                    | "remove_friend"
+            );
         if self.clear_inputs {
             if matches!(op, "create_server" | "join_server" | "create_channel") {
                 self.save_draft(cx);
@@ -635,7 +672,6 @@ impl Desk {
                 self.send_receipts = v["send_receipts"] == true;
                 self.collections = v["message_collections"] == true;
                 self.profiles = v["profiles"] == true;
-                self.registration = v["registration"] != false;
                 self.direct_calls = v["direct_calls"] == true;
                 self.account_controls = v["account_controls"] == true;
                 if !["0.7.", "0.8.", "1.0."]
@@ -648,11 +684,24 @@ impl Desk {
                 if settings::save(&self.client.addr).is_err() {
                     self.notify("本次连接成功，但地址未能保存");
                 }
-                self.page = Page::Login;
+                self.registration = Some(v["registration"] != false);
+                if self.page != Page::Register || self.registration == Some(false) {
+                    self.page = Page::Login;
+                }
             }
-            "login" | "register" => {
+            "login" | "register" | "resume" => {
                 self.client.token = st(&v, "token");
-                self.user = v;
+                if op != "resume" {
+                    if self.remember {
+                        if crate::session::save(&self.client, &v).is_err() {
+                            let _ = crate::session::forget(&self.client.addr);
+                            self.notify("登录成功，Windows 未能保存登录状态");
+                        }
+                    } else if crate::session::forget(&self.client.addr).is_err() {
+                        self.notify("无法清除本机保存的登录状态");
+                    }
+                }
+                self.user = json!({"id":id(&v),"name":st(&v,"name")});
                 self.page = Page::Home;
                 self.online = true;
             }
@@ -721,8 +770,8 @@ impl Desk {
         if self.busy {
             return;
         }
-        if self.page == Page::Address {
-            self.client.addr = value(&self.address, cx);
+        if self.registration.is_none() {
+            self.client.addr = settings::connection_address(&self.address.read(cx).value());
             if self.client.addr.is_empty() {
                 self.error = "请填写服务器地址和端口".into();
                 return;
@@ -739,6 +788,9 @@ impl Desk {
         }
     }
     fn logout(&mut self) {
+        if crate::session::forget(&self.client.addr).is_err() {
+            self.notify("无法清除 Windows 凭据，请在凭据管理器中移除 4dm 登录");
+        }
         let client = self.client.clone();
         std::thread::spawn(move || {
             let _ = client.rpc(json!({"op":"logout"}));
@@ -762,6 +814,12 @@ impl Desk {
     }
     fn open(&mut self, d: Dialog, win: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
+            return;
+        }
+        if d == Dialog::Sharing && !crate::ffmpeg::ready() {
+            self.system_audio = false;
+            self.preferences(Section::Screen, win, cx);
+            self.share_after_install = self.call.as_ref().map(|c| c.started);
             return;
         }
         if d == Dialog::Password {
@@ -1026,20 +1084,14 @@ impl Desk {
         if is_addr {
             form = form
                 .child(text("输入 4dm 服务端地址，进入你的社区。", 15., LIGHT).mb(px(14.)))
-                .child(
-                    col()
-                        .gap(px(9.))
-                        .child(bold("服务器地址", 14., WHITE))
-                        .child(field(&self.address, "globe", self.busy))
-                        .child(text(
-                            "加密连接用 tls://域名:端口。可信局域网可填 IP:端口。",
-                            13.,
-                            SOFT,
-                        )),
-                );
+                .child(server_field(
+                    &self.address,
+                    self.busy,
+                    "加密连接用 tls://域名:端口。可信局域网可填 IP:端口。",
+                ));
         } else {
-            form = form
-                .child(
+            if !settings::FIXED {
+                form = form.child(
                     row()
                         .gap(px(9.))
                         .mb(px(7.))
@@ -1055,6 +1107,7 @@ impl Desk {
                                 .on_click(cx.listener(|s, _, w, cx| {
                                     if !s.busy {
                                         s.error.clear();
+                                        s.registration = None;
                                         s.page = Page::Address;
                                         clear(&s.password, w, cx);
                                         focus(&s.address, w, cx);
@@ -1062,12 +1115,38 @@ impl Desk {
                                     }
                                 })),
                         ),
+                );
+            }
+            let submitting = self.busy && self.registration.is_some();
+            form = form
+                .child(field(&self.username, "user", submitting))
+                .child(field(&self.password, "lock", submitting))
+                .child(
+                    quiet_button("remember-login")
+                        .justify_start()
+                        .h(px(24.))
+                        .child(icon(
+                            if self.remember {
+                                "square-check"
+                            } else {
+                                "square"
+                            },
+                            17.,
+                            if self.remember { ACCENT } else { SOFT },
+                        ))
+                        .child(text("在此电脑上保持登录", 13., LIGHT))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if !s.busy {
+                                s.remember = !s.remember;
+                                cx.notify();
+                            }
+                        })),
                 )
-                .child(field(&self.username, "user", self.busy))
-                .child(field(&self.password, "lock", self.busy))
                 .child(text(
-                    if self.client.secure() {
+                    if self.client.secure() && self.registration.is_some() {
                         "TLS 1.3 已连接 · 证书已验证"
+                    } else if self.client.secure() {
+                        "等待验证服务器证书"
                     } else {
                         "明文连接 · 仅限可信网络，请勿复用密码。"
                     },
@@ -1078,7 +1157,13 @@ impl Desk {
         form = form.child(
             solid(
                 "authenticate",
-                if self.busy { "正在连接…" } else { label },
+                if self.busy {
+                    "正在连接…"
+                } else if !is_addr && self.registration.is_none() {
+                    "重新连接"
+                } else {
+                    label
+                },
                 "arrow-right",
             )
             .mt(px(6.))
@@ -1090,14 +1175,8 @@ impl Desk {
             })),
         );
         if is_addr {
-            form = form.child(
-                row()
-                    .justify_center()
-                    .gap(px(7.))
-                    .child(icon("check", 15., SOFT))
-                    .child(text("验证成功后，本机会记住该地址", 13., SOFT)),
-            );
-        } else if !self.registration {
+            form = form.child(server_note());
+        } else if self.registration == Some(false) {
             form = form.child(text("此服务端已关闭注册，请使用已有账号。", 13., SOFT));
         } else {
             form = form.child(
@@ -1113,13 +1192,15 @@ impl Desk {
                         ACCENT,
                     ))
                     .on_click(cx.listener(move |s, _, w, cx| {
-                        if !s.busy {
+                        if !s.busy || s.registration.is_none() {
                             s.page = if register {
                                 Page::Login
                             } else {
                                 Page::Register
                             };
-                            s.error.clear();
+                            if s.registration.is_some() {
+                                s.error.clear();
+                            }
                             clear(&s.password, w, cx);
                             focus(&s.username, w, cx);
                             cx.notify();
@@ -1296,7 +1377,26 @@ impl Desk {
                             .when(!selected && self.history.has_draft(server, n, None), |b| {
                                 b.child(icon("pencil", 13., MINT))
                             })
-                            .on_click(cx.listener(move |s, _, w, cx| s.select(server, n, w, cx))),
+                            .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
+                                if s.busy {
+                                    return;
+                                }
+                                s.select(server, n, w, cx);
+                                if event.click_count() == 2
+                                    && kind == "voice"
+                                    && s.data.channel()["kind"] == "voice"
+                                    && !s.in_call()
+                                {
+                                    if !s.data.can(perm::VOICE) {
+                                        s.notify("当前身份组无法加入语音");
+                                    } else if s.call.is_some() {
+                                        s.notify("请先结束当前通话，再加入其他频道");
+                                    } else {
+                                        s.join_or_return(n, w, cx);
+                                    }
+                                    cx.notify();
+                                }
+                            })),
                     );
                     if let Some(peers) = ch["participants"].as_array() {
                         for peer in peers.iter().filter_map(V::as_i64) {
@@ -1894,7 +1994,7 @@ impl Desk {
                         if voice && !d.can(perm::VOICE) {
                             "当前身份组无法加入语音。"
                         } else if voice {
-                            "点击「加入语音」即可在频道内通话和共享屏幕。"
+                            "双击左侧语音频道或点击「加入语音」即可通话。"
                         } else {
                             "发送文字或附件。输入 /help 查看可用命令。"
                         },
@@ -2476,7 +2576,8 @@ impl Render for Desk {
                             .pl(px(6.))
                             .child(icon("audio-lines", 17., ACCENT))
                             .child(text("4dm  社区", 12., WHITE))
-                            .child(badge(env!("CARGO_PKG_VERSION"), LIGHT, BUTTON)),
+                            .child(badge(env!("CARGO_PKG_VERSION"), LIGHT, BUTTON))
+                            .child(quit_button()),
                     ),
             );
         let preferences = matches!(

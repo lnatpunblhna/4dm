@@ -1605,6 +1605,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dfn3_rs"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ccc5b8ba365194ed3cc4d74bc13946fb964f930808fccd692df99e48c4b1172"
+dependencies = [
+ "realfft",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2250,7 +2259,7 @@ dependencies = [
 
 [[package]]
 name = "fourdm"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64 0.22.1",
  "cpal",
@@ -2281,8 +2290,10 @@ name = "fourdm-audio"
 version = "0.7.0"
 dependencies = [
  "cpal",
+ "dfn3_rs",
  "nnnoiseless",
  "opus1",
+ "serde",
  "sonora",
 ]
 
@@ -2317,7 +2328,7 @@ dependencies = [
 
 [[package]]
 name = "fourdm-server"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "argon2",
  "base64 0.22.1",

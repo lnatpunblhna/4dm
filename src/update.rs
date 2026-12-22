@@ -13,7 +13,10 @@ use std::{
 
 const API: &str = "https://api.github.com/repos/lnatpunblhna/4dm/releases/latest";
 const RELEASES: &str = "https://github.com/lnatpunblhna/4dm/releases/download";
-const SETUP: &str = "4dm-Setup-x64.exe";
+const SETUP: &str = match crate::settings::FIXED_SETUP {
+    Some(name) => name,
+    None => "4dm-Setup-x64.exe",
+};
 const MAX_SIZE: u64 = 256 * 1024 * 1024;
 type Result<T> = std::result::Result<T, String>;
 

@@ -1,5 +1,5 @@
 name: 4dm
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
@@ -17,6 +17,30 @@ jobs:
             cargo test --locked --manifest-path "$component/Cargo.toml"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+  package-windows:
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Windows installers and portable packages
+        shell: pwsh
+        run: |
+          if (!(Get-Command makensis.exe -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:Path += ";${env:ProgramFiles(x86)}\NSIS"
+          }
+          ./release-windows.ps1
+      - name: Upload Windows packages and checksums
+        uses: actions/upload-artifact@v6
+        with:
+          name: 4dm-Windows-x64
+          path: |
+            dist-release/*.exe
+            dist-release/*.zip
+            dist-release/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
   server:
     runs-on: ubuntu-latest
     steps:
@@ -35,6 +59,25 @@ jobs:
           python3 server/tests/container_smoke.py setup
           docker compose restart server
           python3 server/tests/container_smoke.py verify
+      - name: Export tested Linux server image
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("server/Cargo.toml", "rb"))["package"]["version"])')
+          image="localhost/4dm-server:$version"
+          docker tag "$(docker compose images -q server)" "$image"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/amd64
+          docker save "$image" | gzip -n > 4dm-server-linux-amd64.tar.gz
+          sha256sum 4dm-server-linux-amd64.tar.gz > SHA256SUMS-linux.txt
+      - uses: actions/upload-artifact@v6
+        if: github.event_name != 'pull_request'
+        with:
+          name: 4dm-server-linux-amd64
+          path: |
+            4dm-server-linux-amd64.tar.gz
+            SHA256SUMS-linux.txt
+          if-no-files-found: error
+          compression-level: 0
       - if: failure()
         run: docker compose logs
       - if: always()

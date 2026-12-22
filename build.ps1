@@ -53,21 +53,20 @@ try {
         [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($path))
         Copy-Item -LiteralPath $file -Destination $path -Force
     }
-    $ffmpegFiles = @()
+    # All desktop variants install the screen component on demand. Keep the
+    # legacy -WithoutFFmpeg switch for callers expecting the -Lite filenames.
     $suffix = ""
     if ($WebOnly) {
         $suffix = "-Web"
     } elseif ($WithoutFFmpeg) {
         $suffix = "-Lite"
-    } else {
-        $ffmpegFiles = @(& "$PSScriptRoot/package-ffmpeg.ps1" -Destination $destination)
     }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = Join-Path $destination "4dm-Windows-x64$suffix.zip"
     $temp = "$archive.$PID.tmp"
     $zip = [System.IO.Compression.ZipFile]::Open($temp, 'Create')
     try {
-        foreach ($file in ($programs + $assets + $ffmpegFiles)) {
+        foreach ($file in ($programs + $assets)) {
             [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $zip, (Join-Path $destination $file), $file, 'Fastest')
         }

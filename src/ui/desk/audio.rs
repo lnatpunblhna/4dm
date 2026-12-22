@@ -1,4 +1,5 @@
 use super::*;
+use fourdm_audio::NoiseMode;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use std::collections::BTreeMap;
 
@@ -9,6 +10,7 @@ pub(super) struct Panel {
     pub peers: BTreeMap<Id, u16>,
     devices: fourdm_audio::Devices,
     scanning: bool,
+    scanned: Option<Instant>,
 }
 impl Panel {
     pub fn new(cx: &mut Context<Desk>) -> Self {
@@ -52,10 +54,21 @@ impl Panel {
             devices: Default::default(),
             peers: Default::default(),
             scanning: false,
+            scanned: None,
         }
     }
 }
 impl Desk {
+    pub(super) fn refresh_audio_panel(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.modal, Some(Dialog::Sound | Dialog::Device(_)))
+            && self
+                .audio
+                .scanned
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            self.scan_audio(cx);
+        }
+    }
     pub(super) fn apply_audio(&self) {
         if let Some(call) = &self.call {
             call.send(Command::Configure(self.audio.prefs.clone()));
@@ -70,6 +83,7 @@ impl Desk {
         if self.audio.scanning {
             return;
         }
+        let initial = self.audio.scanned.is_none();
         self.audio.scanning = true;
         let task = cx
             .background_executor()
@@ -78,9 +92,12 @@ impl Desk {
             let result = task.await;
             let _ = weak.update(cx, |s, cx| {
                 s.audio.scanning = false;
+                s.audio.scanned = Some(Instant::now());
                 match result {
-                    Ok(d) => s.audio.devices = d,
-                    Err(e) => s.notify(e),
+                    Ok(d) if d != s.audio.devices => s.audio.devices = d,
+                    Err(e) if initial => s.notify(e),
+                    _ if !initial => return,
+                    _ => (),
                 }
                 cx.notify();
             });
@@ -159,7 +176,9 @@ impl Desk {
             .enumerate()
         {
             let active = *current == device;
-            let label = device.clone().unwrap_or_else(|| "跟随系统默认设备".into());
+            let label = device
+                .clone()
+                .unwrap_or_else(|| self.default_device_label(input));
             list = list.child(
                 button(("device", i))
                     .w_full()
@@ -179,7 +198,11 @@ impl Desk {
                         } else {
                             s.audio.prefs.output = device.clone()
                         }
-                        s.apply_audio();
+                        if active {
+                            s.command(Command::ReopenDevice(input));
+                        } else {
+                            s.apply_audio();
+                        }
                         s.persist_audio();
                         s.modal = Some(Dialog::Sound);
                         cx.notify();
@@ -189,7 +212,7 @@ impl Desk {
         col()
             .gap(px(15.))
             .child(list)
-            .when(names.is_empty() && !self.audio.scanning, |r| {
+            .when(names.is_empty() && self.audio.scanned.is_some(), |r| {
                 r.child(text("未检测到可用设备，请连接后刷新。", 13., SOFT))
             })
             .child(
@@ -205,7 +228,7 @@ impl Desk {
                         chip(
                             "rescan",
                             "refresh-cw",
-                            if self.audio.scanning {
+                            if self.audio.scanning && self.audio.scanned.is_none() {
                                 "正在扫描…"
                             } else {
                                 "刷新设备"
@@ -218,6 +241,16 @@ impl Desk {
                     ),
             )
     }
+    fn default_device_label(&self, input: bool) -> String {
+        let devices = &self.audio.devices;
+        let name = if input {
+            &devices.default_input
+        } else {
+            &devices.default_output
+        };
+        name.as_ref()
+            .map_or_else(|| "跟随系统默认设备".into(), |n| format!("系统默认 · {n}"))
+    }
     pub(super) fn audio_options(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let mut devices = row().gap(px(14.));
         for (input, label, glyph, color) in [
@@ -225,11 +258,11 @@ impl Desk {
             (false, "输出设备", "headphones", ACCENT),
         ] {
             let (selected, names) = self.endpoints(input);
-            let lost =
-                !self.audio.scanning && selected.as_ref().is_some_and(|s| !names.contains(s));
+            let lost = self.audio.scanned.is_some()
+                && selected.as_ref().is_some_and(|s| !names.contains(s));
             let name = selected
                 .clone()
-                .unwrap_or_else(|| "跟随系统默认设备".into());
+                .unwrap_or_else(|| self.default_device_label(input));
             devices = devices.child(
                 quiet_button(("picker", input as usize))
                     .flex_1()
@@ -347,7 +380,52 @@ impl Desk {
                     })),
             );
         }
-        let ai = self.audio.prefs.ai;
+        let enabled = self.audio.prefs.effects[0];
+        let selected = self.audio.prefs.noise_mode;
+        let mut modes = row().gap(px(4.)).rounded(px(10.)).p(px(3.)).bg(rgb(BUTTON));
+        for (id, mode, name, hint) in [
+            (
+                "light",
+                NoiseMode::Light,
+                "轻量",
+                "RNNoise · 低延迟，处理器占用较低",
+            ),
+            (
+                "smart",
+                NoiseMode::Smart,
+                "智能",
+                "DeepFilterNet3 · 平衡人声和背景降噪",
+            ),
+            (
+                "strong",
+                NoiseMode::Strong,
+                "强力",
+                "DeepFilterNet3 + 噪声门 · 压低说话间隙的噪声",
+            ),
+        ] {
+            let active = mode == selected;
+            modes = modes.child(
+                button(id)
+                    .h(px(28.))
+                    .px(px(12.))
+                    .rounded(px(7.))
+                    .when(active, |b| b.bg(rgb(if enabled { PRIMARY } else { EDGE })))
+                    .child(bold(name, 13., if active { WHITE } else { LIGHT }))
+                    .tooltip(move |w, c| component::tooltip::Tooltip::new(hint).build(w, c))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.audio.prefs.noise_mode = mode;
+                        s.apply_audio();
+                        s.persist_audio();
+                        cx.notify();
+                    })),
+            );
+        }
+        let status = match (enabled, selected) {
+            (false, _) => "背景降噪已关闭",
+            (_, NoiseMode::Light) => "RNNoise",
+            (_, NoiseMode::Smart) => "DeepFilterNet3",
+            (_, NoiseMode::Strong) => "DeepFilterNet3 + 噪声门",
+        };
         controls
             .child(
                 card()
@@ -355,31 +433,8 @@ impl Desk {
                         row()
                             .child(bold("麦克风处理", 16., WHITE))
                             .child(fill())
-                            .child(
-                                quiet_button("denoiser")
-                                    .px(px(9.))
-                                    .h(px(34.))
-                                    .child(text(
-                                        if ai {
-                                            "降噪模式   ·   本地 AI  /  RNNoise"
-                                        } else {
-                                            "降噪模式   ·   标准  /  低占用"
-                                        },
-                                        13.,
-                                        if self.audio.prefs.effects[0] {
-                                            MINT
-                                        } else {
-                                            SOFT
-                                        },
-                                    ))
-                                    .child(icon("refresh-cw", 14., LIGHT))
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        s.audio.prefs.ai = !ai;
-                                        s.apply_audio();
-                                        s.persist_audio();
-                                        cx.notify();
-                                    })),
-                            ),
+                            .child(text(status, 12., if enabled { MINT } else { SOFT }).truncate())
+                            .child(modes.ml(px(10.))),
                     )
                     .child(switches),
             )

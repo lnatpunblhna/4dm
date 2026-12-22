@@ -5,6 +5,7 @@ use super::*;
 pub(super) enum Section {
     Account,
     Audio,
+    Screen,
     Studio,
     Game,
     Keys,
@@ -13,10 +14,11 @@ pub(super) enum Section {
 }
 
 impl Section {
-    fn all() -> [Self; 7] {
+    fn all() -> [Self; 8] {
         [
             Self::Account,
             Self::Audio,
+            Self::Screen,
             Self::Studio,
             Self::Game,
             Self::Keys,
@@ -45,6 +47,13 @@ impl Section {
                 "headphones",
                 0x225da1,
                 Art::Mixer(volumes),
+            ),
+            Self::Screen => Scene::new(
+                "屏幕共享",
+                "管理共享屏幕所需的 FFmpeg 组件。",
+                "screen-share",
+                0x3252ad,
+                Art::Layers,
             ),
             Self::Studio => Scene::new(
                 "变音工坊",
@@ -86,6 +95,48 @@ impl Section {
 }
 
 impl Desk {
+    fn download_component(&mut self, cx: &mut Context<Self>) {
+        if self.component.progress.is_some() || crate::ffmpeg::ready() {
+            return;
+        }
+        let progress = Arc::default();
+        self.component.progress = Some(Arc::clone(&progress));
+        self.component.error = None;
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::ffmpeg::install(&progress) });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |s, cx| {
+                s.component.progress = None;
+                match result {
+                    Err(e) => s.component.error = Some(e),
+                    Ok(()) => {
+                        let resume = s.share_after_install.take();
+                        if s.section == Section::Screen
+                            && s.modal == Some(Dialog::Settings)
+                            && s.in_call()
+                            && s.call.as_ref().is_some_and(|c| {
+                                resume == Some(c.started)
+                                    && c.live.source.is_none()
+                                    && !c.live.sharing
+                            })
+                        {
+                            // Never start capture or enable loopback on download completion.
+                            s.system_audio = false;
+                            s.modal = Some(Dialog::Sharing);
+                        } else {
+                            s.notify("FFmpeg 已就绪，可以共享屏幕");
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn preferences(&mut self, section: Section, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -298,10 +349,11 @@ impl Desk {
         let compact = f32::from(size.height) < 800.;
         let narrow = f32::from(size.width) < 1160.;
         let scene = self.section.scene(self.audio.prefs.volumes);
-        let step = if compact { 43. } else { 50. };
+        let step = if compact { 41. } else { 47. };
         let group = if compact { 32. } else { 42. };
         let offset = |i: usize| {
-            i as f32 * step + group * (1. + (i >= 1) as u8 as f32 + (i >= 4) as u8 as f32)
+            i as f32 * step
+                + group * (1. + (i >= 1) as u8 as f32 + (i >= Section::Keys as usize) as u8 as f32)
         };
         let idx = self.motion.row.floor() as usize;
         let top = offset(idx) + (offset(idx + 1) - offset(idx)) * self.motion.row.fract();
@@ -332,7 +384,7 @@ impl Desk {
             if let Some(label) = match i {
                 0 => Some("我的账号"),
                 1 => Some("语音与游戏"),
-                4 => Some("应用设置"),
+                5 => Some("应用设置"),
                 _ => None,
             } {
                 menu = menu.child(
@@ -441,6 +493,47 @@ impl Desk {
                 } else {
                     content.child(self.audio_options(compact, cx))
                 }
+            }
+            Section::Screen => {
+                let downloading = self.component.progress.is_some();
+                let installed = crate::ffmpeg::ready() && !downloading;
+                let status = if installed {
+                    badge("已安装", MINT, BUTTON)
+                } else if downloading {
+                    badge("安装中", ACCENT, BUTTON)
+                } else {
+                    badge("未安装", ACCENT, BUTTON)
+                };
+                let description = "从 Gyan 下载，校验通过后安装到当前 Windows 用户目录。语音和聊天无需安装此组件。";
+                content
+                    .child(
+                        row()
+                            .gap(px(10.))
+                            .child(bold("FFmpeg 9.1", 17., WHITE))
+                            .child(fill())
+                            .child(status),
+                    )
+                    .child(text(description, 14., LIGHT))
+                    .when(!installed, |c| {
+                        c.child(
+                            solid("get-ffmpeg", self.component.label(), "download")
+                                .when(downloading, |b| b.opacity(0.7))
+                                .on_click(cx.listener(|s, _, _, cx| s.download_component(cx))),
+                        )
+                    })
+                    .when_some(self.component.error.clone(), |c, e| {
+                        c.child(text(e, 13., RED))
+                    })
+                    .when(installed && self.in_call(), |c| {
+                        c.child(
+                            chip("back-call", "headphones", "返回通话").on_click(cx.listener(
+                                |s, _, _, cx| {
+                                    s.modal = None;
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    })
             }
             Section::Game => content
                 .child(bold("浮窗显示", 15., WHITE))
@@ -594,6 +687,10 @@ impl Desk {
             );
         if !simple {
             let (lead, sub) = match self.section {
+                Section::Screen if crate::ffmpeg::ready() => {
+                    ("共享组件已就绪", "在通话中点击「共享屏幕」选择画质。")
+                }
+                Section::Screen => ("共享前需要安装组件", "安装完成后，由你确认何时开始共享。"),
                 Section::Keys => ("键盘操作", "组合键在 4dm 窗口处于前台时生效。"),
                 Section::Game => (
                     "桌面浮窗",

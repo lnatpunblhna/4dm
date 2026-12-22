@@ -1,16 +1,32 @@
-//! Only a verified endpoint is persisted. A compiled default is just an editable suggestion.
+//! Only editable clients use the saved endpoint. Fixed installers have their own update asset.
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
 };
 
-const PRESET: &str = match option_env!("FOURDM_SERVER_ADDR") {
+pub const PRESET: &str = match option_env!("FOURDM_SERVER_ADDR") {
     Some(addr) => addr,
     None => match option_env!("ECHO_SERVER_ADDR") {
         Some(addr) => addr,
         None => "",
     },
 };
+
+pub const FIXED_SETUP: Option<&str> = match option_env!("FOURDM_FIXED_SETUP") {
+    Some(name) if !name.is_empty() => {
+        assert!(
+            !PRESET.is_empty(),
+            "A fixed installer requires a server address"
+        );
+        Some(name)
+    }
+    _ => None,
+};
+pub const FIXED: bool = FIXED_SETUP.is_some();
+
+pub fn connection_address(input: &str) -> String {
+    if FIXED { PRESET } else { input }.trim().to_owned()
+}
 
 fn profile() -> io::Result<PathBuf> {
     env::var_os("APPDATA")
@@ -35,6 +51,9 @@ fn choose(saved: Option<String>, preset: &str) -> (String, bool) {
     }
 }
 pub fn load() -> (String, bool) {
+    if FIXED {
+        return (PRESET.trim().into(), false);
+    }
     choose(
         profile().and_then(|p| read_setting(&p, "server.txt")).ok(),
         PRESET,
@@ -59,6 +78,9 @@ pub fn save_updates(on: bool) -> io::Result<()> {
     )
 }
 pub fn save(addr: &str) -> io::Result<()> {
+    if FIXED {
+        return Ok(());
+    }
     save_at(&profile()?.join("4dm/server.txt"), addr)
 }
 
@@ -71,7 +93,7 @@ pub struct Sound {
     pub volumes: [u16; 3],
     pub effects: [bool; 3],
     pub quality: usize,
-    pub ai: bool,
+    pub noise_mode: fourdm_audio::NoiseMode,
     pub preset: u8,
     pub bypass: bool,
     pub pitch: i8,
@@ -86,7 +108,7 @@ impl Default for Sound {
             volumes: [100; 3],
             effects: [true; 3],
             quality: 1,
-            ai: true,
+            noise_mode: fourdm_audio::NoiseMode::Smart,
             preset: 0,
             bypass: false,
             pitch: 0,
@@ -150,7 +172,7 @@ mod tests {
         let mut sound = Sound::parse(r#"{"input":"耳机","volumes":[0,155,450],"quality":999}"#);
         assert_eq!(sound.volumes, [0, 155, 200]);
         assert_eq!(sound.quality, 4);
-        assert!(sound.ai);
+        assert_eq!(sound.noise_mode, fourdm_audio::NoiseMode::Smart);
         assert!(!sound.effect().active());
         sound.preset = 3;
         sound.pitch = -6;
@@ -163,6 +185,28 @@ mod tests {
         sound.effects[0] = false;
         assert_eq!(Sound::parse(&serde_json::to_string(&sound).unwrap()), sound);
         assert_eq!(Sound::parse("bad data"), Sound::default());
+    }
+    #[test]
+    fn old_audio_settings_use_smart_without_enabling_disabled_effects() {
+        use fourdm_audio::NoiseMode;
+        let mut prefs = Sound::parse(r#"{"ai":false,"effects":[false,true,false],"input":"USB"}"#);
+        assert_eq!(prefs.noise_mode, NoiseMode::Smart);
+        assert_eq!(prefs.effects, [false, true, false]);
+        assert_eq!(prefs.input.as_deref(), Some("USB"));
+        for mode in [NoiseMode::Light, NoiseMode::Smart, NoiseMode::Strong] {
+            prefs.noise_mode = mode;
+            assert_eq!(Sound::parse(&serde_json::to_string(&prefs).unwrap()), prefs);
+        }
+    }
+    #[test]
+    fn connection_uses_the_fixed_server_only_in_dedicated_builds() {
+        let input = " 127.0.0.1:47830 ";
+        if FIXED {
+            assert_eq!(load(), (PRESET.into(), false));
+            assert_eq!(connection_address(input), PRESET);
+        } else {
+            assert_eq!(connection_address(input), input.trim());
+        }
     }
     #[test]
     fn first_run_requires_confirmation_and_saved_address_wins() {

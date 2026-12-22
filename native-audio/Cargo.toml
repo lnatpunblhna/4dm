@@ -9,8 +9,10 @@ edition = "2024"
 
 [dependencies]
 cpal = "0.16"
+dfn3_rs = "0.1.2"
 opus1 = "0.3"
 nnnoiseless = { version = "0.5.2", default-features = false }
+serde = { version = "1", features = ["derive"] }
 sonora = "0.3"
 
 [profile.dev.package."*"]

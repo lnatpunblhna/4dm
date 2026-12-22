@@ -1,4 +1,4 @@
-# 4dm 1.0.0 服务端与接口
+# 4dm 1.0.1 服务端与接口
 
 ## 社区身份组权限
 
@@ -94,7 +94,7 @@ docker load -i 4dm-server-linux-amd64.tar.gz
 docker run -d --name fourdm --init --restart unless-stopped \
   --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
   -v fourdm-data:/data -p 127.0.0.1:47830:47830 -p 127.0.0.1:8787:8787 \
-  localhost/4dm-server:1.0.0 --web 0.0.0.0:8787
+  localhost/4dm-server:1.0.1 --web 0.0.0.0:8787
 ```
 
 Compose 停服备份示例（在仓库根目录执行）。

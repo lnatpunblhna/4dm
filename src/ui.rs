@@ -63,7 +63,7 @@ fn button(id: impl Into<ElementId>) -> Stateful<Div> {
         .hover(|s| s.opacity(0.88))
         .active(|s| s.opacity(0.68))
 }
-fn solid(id: &'static str, label: &'static str, glyph: &str) -> Stateful<Div> {
+fn solid(id: &'static str, label: impl Into<SharedString>, glyph: &str) -> Stateful<Div> {
     button(id)
         .bg(rgb(PRIMARY))
         .px(px(16.))
@@ -78,6 +78,20 @@ fn badge(label: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
         .py(px(2.))
         .bg(rgb(bg))
         .child(bold(label, 11., fg))
+}
+fn quit_button() -> Stateful<Div> {
+    quiet_button("exit-4dm")
+        // Exclude the button from the parent title bar's native drag region.
+        .occlude()
+        .h(px(26.))
+        .px(px(9.))
+        .child(icon("power", 14., SOFT))
+        .child(text("退出程序", 12., SOFT))
+        .tooltip(|w, c| {
+            component::tooltip::Tooltip::new("退出 4dm 并结束通话。点 × 仅最小化到任务栏。")
+                .build(w, c)
+        })
+        .on_click(|_, _, cx| cx.quit())
 }
 fn bars(color: u32) -> Div {
     row().gap(px(2.)).children(
@@ -708,6 +722,11 @@ impl ClassicRoom {
                 "朋友连接到同一台服务器后，在大厅粘贴邀请码即可加入。仅与信任的人分享邀请码。",
                 "复制邀请码",
             ),
+            Popup::Share if !ffmpeg::ready() => (
+                "屏幕共享设置",
+                "共享前需要安装 FFmpeg 9.1。下载并校验后，请再次确认共享。",
+                "下载组件",
+            ),
             Popup::Share => {
                 if self.room.is_some() {
                     (
@@ -769,6 +788,37 @@ impl ClassicRoom {
                 r.child(text(description, 14., LIGHT))
             });
         match p {
+            Popup::Share if !ffmpeg::ready() => {
+                card = card
+                    .when_some(self.component.error.clone(), |c, e| {
+                        c.child(text(e, 13., RED))
+                    })
+                    .child(
+                        solid("classic-ffmpeg", self.component.label(), "download").on_click(
+                            cx.listener(|s, _, _, cx| {
+                                if s.component.progress.is_some() || ffmpeg::ready() {
+                                    return;
+                                }
+                                let progress = Arc::default();
+                                s.component.progress = Some(Arc::clone(&progress));
+                                s.component.error = None;
+                                let task = cx
+                                    .background_executor()
+                                    .spawn(async move { ffmpeg::install(&progress) });
+                                cx.spawn(async move |weak, cx| {
+                                    let result = task.await;
+                                    let _ = weak.update(cx, |s, cx| {
+                                        s.component.progress = None;
+                                        s.component.error = result.err();
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                                cx.notify();
+                            }),
+                        ),
+                    );
+            }
             Popup::Emoji => {
                 let mut emojis = row().justify_between();
                 for (i, glyph) in ["👍", "❤️", "😂", "🎉", "🔥", "👏", "🥰", "👋"]
@@ -833,7 +883,9 @@ impl ClassicRoom {
                             }
                             Popup::Mic => s.toggle_mic(),
                             Popup::Share => {
-                                if s.frame.is_some() && s.room.is_some() {
+                                if !ffmpeg::ready() {
+                                    s.popup = Some(Popup::Share);
+                                } else if s.frame.is_some() && s.room.is_some() {
                                     s.note("已有成员在共享屏幕，请等对方结束共享");
                                 } else {
                                     s.clear_frame(win);
@@ -901,6 +953,7 @@ impl Render for ClassicRoom {
                             .pl(px(5.))
                             .child(icon("audio-lines", 16., MINT))
                             .child(text("4dm  语音空间", 12., LIGHT))
+                            .child(quit_button())
                             .when(self.joined && self.room.is_none(), |r| {
                                 r.child(badge("演示模式", LIGHT, BUTTON))
                             }),
@@ -952,6 +1005,42 @@ fn field(state: &Entity<InputState>, glyph: &str, busy: bool) -> Div {
         .child(icon(glyph, 19., SOFT))
         .child(fill().child(Input::new(state).appearance(false).readonly(busy)))
 }
+fn server_field(address: &Entity<InputState>, busy: bool, hint: &'static str) -> Div {
+    let group = col().gap(px(9.)).child(bold("服务器地址", 14., WHITE));
+    if settings::FIXED {
+        group.child(
+            row()
+                .gap(px(10.))
+                .px(px(14.))
+                .h(px(50.))
+                .rounded(px(11.))
+                .bg(rgb(BUTTON))
+                .child(icon("server", 19., ACCENT))
+                .child(text(settings::PRESET, 16., WHITE)),
+        )
+    } else {
+        group
+            .child(field(address, "globe", busy))
+            .child(text(hint, 13., SOFT))
+    }
+}
+
+fn server_note() -> Div {
+    row()
+        .justify_center()
+        .gap(px(7.))
+        .child(icon("check", 15., SOFT))
+        .child(text(
+            if settings::FIXED {
+                "此版本的服务器地址已固定"
+            } else {
+                "验证成功后，本机会记住该地址"
+            },
+            13.,
+            SOFT,
+        ))
+}
+
 impl ClassicRoom {
     fn entry(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.checking.is_some() || self.connecting.is_some();
@@ -965,7 +1054,7 @@ impl ClassicRoom {
                         .mb(px(9.))
                         .child(icon("server", 17., MINT))
                         .child(text(address.clone(), 14., LIGHT).truncate().flex_1())
-                        .when(!busy, |r| {
+                        .when(!busy && !settings::FIXED, |r| {
                             r.child(
                                 button("switch-server")
                                     .h(px(28.))
@@ -1043,15 +1132,21 @@ impl ClassicRoom {
                         .gap(px(8.))
                         .mb(px(19.))
                         .child(bold("连接服务器", 29., WHITE))
-                        .child(text("输入 4dm 服务端地址，进入语音大厅。", 15., LIGHT)),
+                        .child(text(
+                            if settings::FIXED {
+                                "连接指定服务器，进入语音大厅。"
+                            } else {
+                                "输入 4dm 服务端地址，进入语音大厅。"
+                            },
+                            15.,
+                            LIGHT,
+                        )),
                 )
-                .child(
-                    col()
-                        .gap(px(9.))
-                        .child(bold("服务器地址", 14., WHITE))
-                        .child(field(&self.address, "globe", busy))
-                        .child(text("支持 IP 或域名，请在末尾加上端口号。", 13., SOFT)),
-                )
+                .child(server_field(
+                    &self.address,
+                    busy,
+                    "支持 IP 或域名，请在末尾加上端口号。",
+                ))
                 .child(
                     solid(
                         "verify",
@@ -1070,13 +1165,7 @@ impl ClassicRoom {
                         cx.notify();
                     })),
                 )
-                .child(
-                    row()
-                        .justify_center()
-                        .gap(px(7.))
-                        .child(icon("check", 15., SOFT))
-                        .child(text("验证成功后，本机会记住该地址", 13., SOFT)),
-                );
+                .child(server_note());
         }
         if busy {
             form = form.child(

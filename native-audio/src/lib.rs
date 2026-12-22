@@ -1,10 +1,13 @@
 //! 4dm's native voice engine. The wire format is one raw 20 ms Opus packet,
 //! 48 kHz mono. The caller owns signaling and the transport.
+mod denoise;
 mod effects;
 use cpal::{
     Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+use denoise::Denoiser;
+pub use denoise::NoiseMode;
 pub use effects::Effect;
 use opus1::{Application, Bitrate, Channels, OpusDecoder, OpusEncoder, SampleRate, Signal};
 use sonora::{AudioProcessing, Config, StreamConfig as DspStream, config::GainController2};
@@ -24,6 +27,8 @@ const BLOCK: usize = 480;
 const SAMPLES: usize = BLOCK * 2;
 const MAX_PACKET: usize = 1275;
 const NEURAL: u8 = 8;
+const DEEP: u8 = 16;
+const GATE: u8 = 32;
 const NOISE: u8 = 1;
 const ECHO: u8 = 2;
 const GAIN: u8 = 4;
@@ -36,6 +41,8 @@ type Played = Arc<Mutex<Playback>>;
 pub struct Devices {
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
+    pub default_input: Option<String>,
+    pub default_output: Option<String>,
 }
 
 type Endpoints = Vec<(String, Device)>;
@@ -119,7 +126,18 @@ impl Catalog {
         Ok(Self { inputs, outputs })
     }
     fn names(self) -> Devices {
+        let host = cpal::default_host();
+        let default_name = |items: &Endpoints, default: Option<Device>| {
+            let device = default?;
+            items
+                .iter()
+                .find(|(_, d)| same_device(&device, d))
+                .map(|(name, _)| name.clone())
+                .or_else(|| device.name().ok())
+        };
         Devices {
+            default_input: default_name(&self.inputs, host.default_input_device()),
+            default_output: default_name(&self.outputs, host.default_output_device()),
             inputs: self.inputs.into_iter().map(|v| v.0).collect(),
             outputs: self.outputs.into_iter().map(|v| v.0).collect(),
         }
@@ -175,6 +193,23 @@ struct Endpoint {
     _stream: Stream,
     device: Device,
     failed: Arc<AtomicBool>,
+    pulse: Arc<Pulse>,
+}
+// A WASAPI endpoint can stop delivering callbacks during a headset profile
+// change without reporting a stream error or changing the device ID.
+struct Pulse {
+    start: Instant,
+    last: AtomicU32,
+}
+impl Pulse {
+    fn mark(&self) {
+        self.last
+            .store(self.start.elapsed().as_millis() as u32, Ordering::Relaxed);
+    }
+    fn stalled(&self) -> bool {
+        let last = self.last.load(Ordering::Relaxed);
+        (self.start.elapsed().as_millis() as u32).wrapping_sub(last) > 2000
+    }
 }
 type Report = Box<dyn FnMut(cpal::StreamError) + Send>;
 
@@ -183,7 +218,7 @@ impl Endpoint {
         device: Device,
         errors: &SyncSender<String>,
         label: &'static str,
-        start: impl FnOnce(&Device, Report) -> Result<Stream, String>,
+        start: impl FnOnce(&Device, Report, Arc<Pulse>) -> Result<Stream, String>,
     ) -> Result<Self, String> {
         let failed = Arc::new(AtomicBool::new(false));
         let flag = failed.clone();
@@ -193,11 +228,17 @@ impl Endpoint {
                 let _ = tx.try_send(format!("{label}异常：{e}"));
             }
         });
-        let stream = start(&device, report).map_err(|e| format!("无法启动{label}：{e}"))?;
+        let pulse = Arc::new(Pulse {
+            start: Instant::now(),
+            last: AtomicU32::new(0),
+        });
+        let stream =
+            start(&device, report, pulse.clone()).map_err(|e| format!("无法启动{label}：{e}"))?;
         Ok(Self {
             _stream: stream,
             device,
             failed,
+            pulse,
         })
     }
 
@@ -231,12 +272,22 @@ fn config(flags: u8) -> Config {
         echo_canceller: (flags & ECHO != 0).then(Default::default),
         noise_suppression: (flags & NOISE != 0).then(Default::default),
         // Never change the shared hardware microphone volume.
-        gain_controller2: (flags & GAIN != 0).then(|| GainController2 {
-            adaptive_digital: Some(Default::default()),
-            ..Default::default()
+        gain_controller2: (flags & GAIN != 0 && flags & (DEEP | NEURAL) == 0).then(|| {
+            GainController2 {
+                adaptive_digital: Some(Default::default()),
+                ..Default::default()
+            }
         }),
         ..Default::default()
     }
+}
+
+fn processor(config: Config) -> AudioProcessing {
+    AudioProcessing::builder()
+        .capture_config(DspStream::new(RATE, 1))
+        .render_config(DspStream::new(RATE, 1))
+        .config(config)
+        .build()
 }
 
 fn active(pcm: &[f32]) -> bool {
@@ -247,7 +298,7 @@ fn active(pcm: &[f32]) -> bool {
 struct Voice {
     encoder: OpusEncoder,
     apm: AudioProcessing,
-    neural: Option<Box<nnnoiseless::DenoiseState<'static>>>,
+    denoiser: Denoiser,
     flags: u8,
     packet: [f32; SAMPLES],
     half: usize,
@@ -262,15 +313,10 @@ impl Voice {
         encoder.set_bitrate(Bitrate::BitsPerSecond(NonZeroU32::new(40_000).unwrap()));
         encoder.set_signal(Signal::Voice);
         encoder.set_complexity(6).map_err(|e| e.to_string())?;
-        let apm = AudioProcessing::builder()
-            .capture_config(DspStream::new(RATE, 1))
-            .render_config(DspStream::new(RATE, 1))
-            .config(config(flags))
-            .build();
         Ok(Self {
             encoder,
-            apm,
-            neural: (flags & NEURAL != 0).then(nnnoiseless::DenoiseState::new),
+            apm: processor(config(flags)),
+            denoiser: Denoiser::new(flags),
             flags,
             packet: [0.; SAMPLES],
             half: 0,
@@ -287,13 +333,15 @@ impl Voice {
         flags: u8,
     ) -> Option<(Vec<u8>, bool)> {
         if self.flags != flags {
-            self.apm.apply_config(config(flags));
-            if (self.flags ^ flags) & NEURAL != 0 {
-                self.neural = (flags & NEURAL != 0).then(nnnoiseless::DenoiseState::new);
+            if (self.flags ^ flags) & !GATE != 0 {
+                self.apm.apply_config(config(flags));
             }
+            self.denoiser.configure(self.flags, flags);
             self.flags = flags;
         }
-        let output = &mut self.packet[self.half..self.half + BLOCK];
+        let output: &mut Block = (&mut self.packet[self.half..self.half + BLOCK])
+            .try_into()
+            .unwrap();
         if flags & ECHO != 0 {
             let mut scratch = [0.; BLOCK];
             self.apm
@@ -301,19 +349,10 @@ impl Voice {
                 .ok()?;
             let _ = self.apm.set_stream_delay_ms(delay.clamp(0, 500));
         }
-        self.apm.process_capture_f32(&[mic], &mut [output]).ok()?;
-        // RNNoise uses 10 ms of signed 16-bit amplitude in f32. Keep the
-        // render/capture alignment of AEC3 intact by denoising afterwards.
-        if let Some(model) = &mut self.neural {
-            let mut input = [0.; BLOCK];
-            for (v, x) in input.iter_mut().zip(output.iter()) {
-                *v = x.clamp(-1., 1.) * 32768.;
-            }
-            model.process_frame(output, &input);
-            for x in output {
-                *x /= 32768.;
-            }
-        }
+        self.apm
+            .process_capture_f32(&[mic], &mut [&mut output[..]])
+            .ok()?;
+        self.denoiser.process(output);
         self.half += BLOCK;
         if self.half < SAMPLES {
             return None;
@@ -479,6 +518,7 @@ fn output<T: SizedSample + FromSample<f32>>(
     cfg: &StreamConfig,
     played: Played,
     report: Report,
+    pulse: Arc<Pulse>,
 ) -> Result<Stream, String> {
     let channels = cfg.channels as usize;
     let rate = cfg.sample_rate.0;
@@ -488,6 +528,7 @@ fn output<T: SizedSample + FromSample<f32>>(
         .build_output_stream(
             cfg,
             move |data: &mut [T], info| {
+                pulse.mark();
                 let Ok(mut q) = played.try_lock() else {
                     data.fill(T::EQUILIBRIUM);
                     return;
@@ -524,6 +565,7 @@ fn input<T: SizedSample>(
     cfg: &StreamConfig,
     tx: SyncSender<Captured>,
     report: Report,
+    pulse: Arc<Pulse>,
 ) -> Result<Stream, String>
 where
     f32: FromSample<T>,
@@ -540,6 +582,7 @@ where
         .build_input_stream(
             cfg,
             move |data: &[T], info| {
+                pulse.mark();
                 let ts = info.timestamp();
                 let lag = ts
                     .callback
@@ -568,12 +611,12 @@ where
 
 // Common WASAPI shared-mode and integer endpoint formats.
 macro_rules! stream {
-    ($build:ident,$device:ident,$cfg:ident,$sender:expr,$errors:expr) => {
+    ($build:ident,$device:ident,$cfg:ident,$sender:expr,$errors:expr,$pulse:expr) => {
         match $cfg.sample_format() {
-            SampleFormat::F32 => $build::<f32>($device, &$cfg.config(), $sender, $errors),
-            SampleFormat::I16 => $build::<i16>($device, &$cfg.config(), $sender, $errors),
-            SampleFormat::I32 => $build::<i32>($device, &$cfg.config(), $sender, $errors),
-            SampleFormat::U16 => $build::<u16>($device, &$cfg.config(), $sender, $errors),
+            SampleFormat::F32 => $build::<f32>($device, &$cfg.config(), $sender, $errors, $pulse),
+            SampleFormat::I16 => $build::<i16>($device, &$cfg.config(), $sender, $errors, $pulse),
+            SampleFormat::I32 => $build::<i32>($device, &$cfg.config(), $sender, $errors, $pulse),
+            SampleFormat::U16 => $build::<u16>($device, &$cfg.config(), $sender, $errors, $pulse),
             other => Err(format!("不支持的音频设备格式 {other:?}")),
         }
     };
@@ -647,6 +690,7 @@ impl Audio {
     /// captures the system's default render endpoint.
     pub fn select_output(&mut self, name: Option<&str>) -> Result<(), String> {
         self.output = Selection::new(name);
+        self.speaker = None;
         self.route_output(None)
     }
     fn route_output(&mut self, catalog: Option<&Catalog>) -> Result<(), String> {
@@ -663,15 +707,24 @@ impl Audio {
         result
     }
     fn bind_output(&mut self, device: Device) -> Result<(), String> {
-        if self.speaker.as_ref().is_some_and(|s| s.active_on(&device)) {
+        if self
+            .speaker
+            .as_ref()
+            .is_some_and(|s| s.active_on(&device) && !s.pulse.stalled())
+        {
             return Ok(());
         }
         // Never let two endpoint callbacks consume the same playback queue.
         self.speaker = None;
-        let endpoint = Endpoint::open(device, &self.errors, "播放设备", |device, report| {
-            let cfg = device.default_output_config().map_err(|e| e.to_string())?;
-            stream!(output, device, cfg, self.played.clone(), report)
-        })?;
+        let endpoint = Endpoint::open(
+            device,
+            &self.errors,
+            "播放设备",
+            |device, report, pulse| {
+                let cfg = device.default_output_config().map_err(|e| e.to_string())?;
+                stream!(output, device, cfg, self.played.clone(), report, pulse)
+            },
+        )?;
         self.speaker = Some(endpoint);
         self.played.lock().unwrap().reference.clear();
         Ok(())
@@ -680,6 +733,9 @@ impl Audio {
     /// With the mic off, selection only validates a label. It must never
     /// create a stream, including when the user picks the default endpoint.
     pub fn select_input(&mut self, name: Option<&str>) -> Result<(), String> {
+        if let Some(mic) = &self.mic {
+            mic.endpoint.failed.store(true, Ordering::Relaxed);
+        }
         self.choose_input(name, None)
     }
     fn choose_input(
@@ -784,7 +840,7 @@ impl Audio {
         if self
             .mic
             .as_ref()
-            .is_some_and(|m| m.endpoint.active_on(&device))
+            .is_some_and(|m| m.endpoint.active_on(&device) && !m.endpoint.pulse.stalled())
         {
             return Ok(());
         }
@@ -829,9 +885,12 @@ impl Audio {
             })
             .map_err(|e| e.to_string())?;
         init.recv().map_err(|_| "无法启动音频处理线程")??;
-        let endpoint = Endpoint::open(device, &self.errors, "麦克风", |device, report| {
-            stream!(input, device, cfg, tx, report)
-        })?;
+        let endpoint = Endpoint::open(
+            device,
+            &self.errors,
+            "麦克风",
+            |device, report, pulse| stream!(input, device, cfg, tx, report, pulse),
+        )?;
         self.mic = Some(Microphone {
             endpoint,
             packets,
@@ -891,9 +950,12 @@ impl Audio {
             .map_err(|e| e.to_string())?;
         // CPAL activates AUDCLNT_STREAMFLAGS_LOOPBACK for a capture stream
         // built on a WASAPI render endpoint.
-        let endpoint = Endpoint::open(device, &self.errors, "系统声音", |device, report| {
-            stream!(input, device, cfg, tx, report)
-        })?;
+        let endpoint = Endpoint::open(
+            device,
+            &self.errors,
+            "系统声音",
+            |device, report, pulse| stream!(input, device, cfg, tx, report, pulse),
+        )?;
         self.system = Some(Loopback { endpoint, packets });
         Ok(())
     }
@@ -914,8 +976,17 @@ impl Audio {
 
     pub fn processing(&mut self, noise: bool, aec: bool, agc: bool, ai: bool) {
         let ns = if ai { NEURAL } else { NOISE };
+        self.set_processing(if noise { ns } else { 0 }, aec, agc);
+    }
+
+    /// Select a microphone model without changing playback or screen audio.
+    pub fn microphone_processing(&mut self, mode: Option<NoiseMode>, aec: bool, agc: bool) {
+        self.set_processing(mode.map_or(0, NoiseMode::flags), aec, agc);
+    }
+
+    fn set_processing(&mut self, ns: u8, aec: bool, agc: bool) {
         self.flags.store(
-            ((noise as u8) * ns) | ((aec as u8) * ECHO) | ((agc as u8) * GAIN),
+            ns | ((aec as u8) * ECHO) | ((agc as u8) * GAIN),
             Ordering::Relaxed,
         );
     }
@@ -1002,6 +1073,16 @@ mod tests {
             *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             (*seed as i32 as f32 / i32::MAX as f32) * amplitude
         })
+    }
+    #[test]
+    fn callback_watchdog_recovers_after_new_audio() {
+        let pulse = Pulse {
+            start: Instant::now() - Duration::from_secs(3),
+            last: AtomicU32::new(0),
+        };
+        assert!(pulse.stalled());
+        pulse.mark();
+        assert!(!pulse.stalled());
     }
     #[test]
     fn device_labels_disambiguate_duplicates_and_numbered_devices() {
@@ -1262,6 +1343,62 @@ mod tests {
         assert_eq!(mix.next(), 0.5);
     }
     #[test]
+    fn deep_filter_reduces_noise_and_strong_further_quiets_pauses() {
+        let measure = |flags| {
+            let mut voice = Voice::new(flags, Arc::new(AtomicU8::new(100))).unwrap();
+            let mut seed = 41;
+            let (mut raw, mut filtered) = (0., 0.);
+            for i in 0..200 {
+                let near = noise(&mut seed, 0.03);
+                let result = voice.process(&near, &[0.; BLOCK], 10, flags);
+                assert_eq!(result.is_some(), i % 2 == 1);
+                if i >= 100 {
+                    raw += energy(&near);
+                    if result.is_some() {
+                        filtered += 2. * energy(&voice.packet);
+                    }
+                }
+            }
+            10. * (raw / filtered.max(f32::EPSILON)).log10()
+        };
+        let smart = measure(DEEP);
+        let strong = measure(DEEP | GATE);
+        eprintln!("White noise attenuation: Smart {smart:.1} dB, Strong {strong:.1} dB");
+        assert!(smart > 10. && strong > smart);
+    }
+
+    #[test]
+    fn live_denoiser_changes_preserve_packet_cadence_and_volume_control() {
+        let mut audio = Audio::detached(None, None);
+        let mut voice = Voice::new(0, audio.gain.clone()).unwrap();
+        let mut frames = 0;
+        for mode in [
+            Some(NoiseMode::Light),
+            Some(NoiseMode::Smart),
+            Some(NoiseMode::Strong),
+            None,
+        ] {
+            let enabled = mode.is_some();
+            audio.microphone_processing(mode, enabled, enabled);
+            let flags = audio.flags.load(Ordering::Relaxed);
+            assert_eq!(flags, mode.map_or(0, |m| m.flags() | GAIN | ECHO));
+            for i in 0..21 {
+                audio.volumes(if i < 15 { 100 } else { 0 }, 100, 100);
+                let result = voice.process(&tone(i * BLOCK, 240.), &[0.; BLOCK], 15, flags);
+                frames += 1;
+                assert_eq!(result.is_some(), frames % 2 == 0);
+                assert_eq!(voice.denoiser.enabled(), enabled);
+                if result.is_some() {
+                    assert!(voice.packet.iter().all(|v| v.is_finite() && v.abs() <= 1.));
+                    if i > 16 {
+                        assert_eq!(voice.packet, [0.; SAMPLES]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn neural_denoiser_suppresses_stationary_noise_and_resets() {
         let mut voice = Voice::new(0, Arc::new(AtomicU8::new(100))).unwrap();
         let mut seed = 41;
@@ -1279,11 +1416,11 @@ mod tests {
             }
         }
         assert!(filtered < raw * 0.4 && filtered > 0.);
-        assert!(voice.neural.is_some());
+        assert!(voice.denoiser.enabled());
         for _ in 0..2 {
             voice.process(&[0.25; BLOCK], &[0.; BLOCK], 0, 0);
         }
-        assert!(voice.neural.is_none());
+        assert!(!voice.denoiser.enabled());
         assert!(voice.packet.iter().all(|x| (*x - 0.25).abs() < 0.001));
     }
 

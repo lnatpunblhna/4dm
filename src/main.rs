@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
 mod call;
 mod client;
+mod ffmpeg;
 mod media;
 mod room;
+mod session;
 mod settings;
 mod ui;
 mod update;
@@ -84,6 +86,7 @@ struct ClassicRoom {
     started: Instant,
     seconds: u64,
     popup: Option<Popup>,
+    component: ffmpeg::Download,
     chat: bool,
     expanded: bool,
     unread: usize,
@@ -184,6 +187,7 @@ impl ClassicRoom {
             started: Instant::now(),
             seconds: 0,
             popup: None,
+            component: Default::default(),
             chat: true,
             expanded: false,
             unread: 0,
@@ -198,7 +202,7 @@ impl ClassicRoom {
         };
         if remembered {
             app.verify(cx);
-        } else {
+        } else if !settings::FIXED {
             app.address.update(cx, |a, cx| a.focus(win, cx));
         }
         app
@@ -308,7 +312,7 @@ impl ClassicRoom {
             return;
         }
         self.error = None;
-        let addr = self.address.read(cx).value().trim().to_string();
+        let addr = settings::connection_address(&self.address.read(cx).value());
         if addr.is_empty() {
             self.error = Some("请输入服务器地址和端口。");
             return;
@@ -387,6 +391,9 @@ impl ClassicRoom {
         }
     }
     fn tick(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if self.component.progress.is_some() && self.popup == Some(Popup::Share) {
+            cx.notify();
+        }
         let sec = self.started.elapsed().as_secs();
         let mut redraw = sec != self.seconds && self.joined;
         self.seconds = sec;
@@ -421,7 +428,9 @@ impl ClassicRoom {
                         ResourceBusy => "服务器繁忙，请稍后重试。",
                         _ => "连接失败，请检查地址并确认服务端已启动。",
                     });
-                    self.address.update(cx, |v, cx| v.focus(win, cx));
+                    if !settings::FIXED {
+                        self.address.update(cx, |v, cx| v.focus(win, cx));
+                    }
                 }
             }
             redraw = true;
@@ -467,7 +476,7 @@ impl ClassicRoom {
                 Err(_) => {
                     self.clear_frame(win);
                     self.reset();
-                    self.error = Some("已与服务器断开连接。请重试或更换服务器。");
+                    self.error = Some("已与服务器断开连接。请重试。");
                     latest = None;
                     redraw = true;
                     break;
@@ -571,6 +580,7 @@ impl ClassicRoom {
 }
 
 fn main() {
+    ffmpeg::init();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
@@ -611,16 +621,25 @@ fn main() {
             };
             if std::env::args().any(|a| a == "--classic") {
                 gpui_kit::open_window(options, cx, |win, cx| {
+                    minimize_on_close(win, cx);
                     win.set_window_title("4dm · 经典房间");
                     cx.new(|cx| ClassicRoom::new(win, cx))
                 })
                 .detach_and_log_err(cx);
             } else {
                 gpui_kit::open_window(options, cx, |win, cx| {
+                    minimize_on_close(win, cx);
                     win.set_window_title("4dm · 社区");
                     cx.new(|cx| ui::desk::Desk::new(win, cx))
                 })
                 .detach_and_log_err(cx);
             }
         });
+}
+
+fn minimize_on_close(win: &Window, cx: &App) {
+    win.on_window_should_close(cx, |window, _| {
+        window.minimize_window();
+        false
+    });
 }

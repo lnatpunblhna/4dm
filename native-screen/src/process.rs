@@ -10,8 +10,18 @@ use std::{
 };
 use windows_sys::Win32::System::JobObjects::*;
 
+static RESOLVER: std::sync::OnceLock<fn() -> Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// Desktop builds supply a resolver restricted to the verified component.
+pub fn set_binary_resolver(resolver: fn() -> Option<PathBuf>) {
+    let _ = RESOLVER.set(resolver);
+}
+
 /// Resolve a specific executable rather than inheriting the Windows current-directory search order.
 pub fn binary() -> Option<PathBuf> {
+    if let Some(resolve) = RESOLVER.get() {
+        return resolve();
+    }
     if let Some(p) = env::var_os("FOURDM_FFMPEG")
         .or_else(|| env::var_os("ECHO_FFMPEG"))
         .map(PathBuf::from)

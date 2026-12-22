@@ -56,6 +56,7 @@ pub enum Command {
     Share(u32, u32, usize, Option<bool>),
     Stop,
     Configure(Sound),
+    ReopenDevice(bool),
     PeerVolume(Id, u16),
     Expand(bool),
 }
@@ -333,7 +334,7 @@ fn apply_levels(audio: &mut Audio, sound: &Sound) {
     audio.voice_effect(sound.effect());
     audio.volumes(mic, output, system);
     let [ns, aec, agc] = sound.effects;
-    audio.processing(ns, aec, agc, sound.ai);
+    audio.microphone_processing(ns.then_some(sound.noise_mode), aec, agc);
 }
 /// Private Opus round trip. This worker owns no session, socket or file.
 pub fn preview(sound: Sound, phase: Arc<AtomicU8>) -> Result<(), String> {
@@ -425,7 +426,8 @@ impl Job {
         let mut last_publish = Instant::now();
         let mut stamp = Instant::now();
         let mut frames = 0;
-        let h264 = !cfg!(test) && fourdm_screen::h264_available();
+        let mut installed = crate::ffmpeg::ready();
+        let mut h264 = installed && !cfg!(test) && fourdm_screen::h264_available();
 
         let mut previous = Vec::new();
         while !self.stop.load(Ordering::Acquire) {
@@ -486,6 +488,13 @@ impl Job {
                     }
                 }
             }
+            if !installed && crate::ffmpeg::ready() {
+                installed = true;
+                h264 = fourdm_screen::h264_available();
+                if let Some(me) = current.people.get_mut(&self.me) {
+                    me.h264 = Some(h264);
+                }
+            }
             for command in self.rx.try_iter() {
                 if !current.ready && !matches!(command, Command::Configure(_)) {
                     self.note("请等待语音频道连接成功");
@@ -522,6 +531,18 @@ impl Job {
                         }
                         sound = next;
                     }
+                    Command::ReopenDevice(input) => {
+                        if let Some(a) = &mut audio {
+                            let result = if input {
+                                a.select_input(sound.input.as_deref())
+                            } else {
+                                a.select_output(sound.output.as_deref())
+                            };
+                            if let Err(e) = result {
+                                self.note(e);
+                            }
+                        }
+                    }
                     Command::PeerVolume(id, level) => {
                         if let Some(a) = &mut audio
                             && current.people.contains_key(&id)
@@ -531,6 +552,10 @@ impl Job {
                         }
                     }
                     Command::Share(h, fps, tier, system) => {
+                        if !crate::ffmpeg::ready() {
+                            self.note("请先在设置的「屏幕共享」中下载 FFmpeg");
+                            continue;
+                        }
                         // A quality change cannot start a new capture or change loopback.
                         if system.is_none() && capture.is_none() {
                             continue;
@@ -565,7 +590,7 @@ impl Job {
                 }
             }
             if let Some(a) = &mut audio {
-                if scan.elapsed() >= Duration::from_secs(4) {
+                if scan.elapsed() >= Duration::from_secs(1) {
                     let _ = a.refresh_devices();
                     scan = Instant::now();
                 }

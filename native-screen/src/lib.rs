@@ -4,6 +4,7 @@ mod gdi;
 mod process;
 
 use image::RgbaImage;
+pub use process::set_binary_resolver;
 use process::{Process, binary, command};
 use std::{
     io::{Read, Write},
