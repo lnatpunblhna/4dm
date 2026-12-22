@@ -37,7 +37,8 @@ try {
     # Only ship the named files. An existing server may keep its database here.
     $assets = @(
         "Start-Web.cmd", "docs/images/web-chat.png", "docs/images/web-mobile.png", "docs/images/web-roles.png", "docs/images/web-login.png",
-        "README.md", "LICENSE", "LICENSE-LUCIDE", "native-audio/LICENSE-AUDIO",
+        "README.md", "docs/guide.md", "CONTRIBUTING.md",
+        "LICENSE", "LICENSE-LUCIDE", "native-audio/LICENSE-AUDIO",
         "docs/images/inbox.png", "docs/images/thread.png", "docs/images/studio.png",
         "docs/images/native-call.png", "docs/images/audio.png", "docs/images/chat.png", "docs/images/direct-call.png", "docs/images/groups.png", "docs/images/quality.png",
         "server/docs/backend.md", "native-rtc/README.md", "native-screen/README.md",
