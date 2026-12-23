@@ -158,8 +158,6 @@ impl Desk {
                     .px(px(8.))
                     .h(px(27.))
                     .gap(px(5.))
-                    .border_1()
-                    .border_color(rgb(if mine { 0x459b83 } else { EDGE }))
                     .bg(rgb(if mine { 0x1b3b33 } else { BUTTON }))
                     .child(text(symbol, 15., WHITE))
                     .child(bold(

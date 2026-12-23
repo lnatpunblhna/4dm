@@ -134,9 +134,7 @@ impl Desk {
                     .bottom_0()
                     .right_0()
                     .rounded_full()
-                    .size(px(11.))
-                    .border_2()
-                    .border_color(rgb(PANEL))
+                    .size(px(8.))
                     .bg(rgb(if online { MINT } else { 0x727985 })),
             );
         }

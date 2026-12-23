@@ -1,0 +1,2 @@
+// GPUI loads the main window icon from resource 1.
+1 ICON "assets/4dm.ico"

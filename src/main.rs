@@ -6,6 +6,7 @@ mod media;
 mod room;
 mod session;
 mod settings;
+mod tray;
 mod ui;
 mod update;
 
@@ -67,6 +68,7 @@ struct Message {
     time: String,
 }
 struct ClassicRoom {
+    close_settings: Entity<ui::close::CloseSettings>,
     address: Entity<InputState>,
     endpoint: Option<String>,
     checking: Option<(String, mpsc::Receiver<std::io::Result<()>>)>,
@@ -168,6 +170,7 @@ impl ClassicRoom {
         })
         .detach();
         let mut app = Self {
+            close_settings: ui::close::install(win, cx),
             address,
             endpoint: None,
             checking: None,
@@ -621,25 +624,16 @@ fn main() {
             };
             if std::env::args().any(|a| a == "--classic") {
                 gpui_kit::open_window(options, cx, |win, cx| {
-                    minimize_on_close(win, cx);
                     win.set_window_title("4dm · 经典房间");
                     cx.new(|cx| ClassicRoom::new(win, cx))
                 })
                 .detach_and_log_err(cx);
             } else {
                 gpui_kit::open_window(options, cx, |win, cx| {
-                    minimize_on_close(win, cx);
                     win.set_window_title("4dm · 社区");
                     cx.new(|cx| ui::desk::Desk::new(win, cx))
                 })
                 .detach_and_log_err(cx);
             }
         });
-}
-
-fn minimize_on_close(win: &Window, cx: &App) {
-    win.on_window_should_close(cx, |window, _| {
-        window.minimize_window();
-        false
-    });
 }

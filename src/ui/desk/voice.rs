@@ -261,10 +261,8 @@ impl Desk {
                     .justify_center()
                     .relative()
                     .gap(px(9.))
-                    .bg(rgb(color))
+                    .bg(rgb(if p.talking { SPEAKING } else { color }))
                     .rounded(px(14.))
-                    .border_2()
-                    .border_color(rgb(if p.talking { MINT } else { color }))
                     .child(self.avatar(
                         *n,
                         if small {
@@ -291,7 +289,7 @@ impl Desk {
                             .gap(px(6.))
                             .px(px(6.))
                             .max_w_full()
-                            .child(bold(name, 13., WHITE).truncate())
+                            .child(bold(name, 13., if p.talking { MINT } else { WHITE }).truncate())
                             .child(icon(
                                 if !p.connected {
                                     "refresh-cw"

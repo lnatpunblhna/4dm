@@ -272,8 +272,6 @@ impl Desk {
                     .px(px(17.))
                     .rounded(px(16.))
                     .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(EDGE))
                     .child(
                         row()
                             .size(px(40.))
@@ -299,8 +297,6 @@ impl Desk {
             col()
                 .bg(rgb(PANEL))
                 .rounded(px(17.))
-                .border_1()
-                .border_color(rgb(EDGE))
                 .px(px(20.))
                 .py(px(if compact { 10. } else { 17. }))
                 .gap(px(if compact { 6. } else { 10. }))
@@ -409,7 +405,9 @@ impl Desk {
                     .h(px(28.))
                     .px(px(12.))
                     .rounded(px(7.))
-                    .when(active, |b| b.bg(rgb(if enabled { PRIMARY } else { EDGE })))
+                    .when(active, |b| {
+                        b.bg(rgb(if enabled { PRIMARY } else { SELECTED }))
+                    })
                     .child(bold(name, 13., if active { WHITE } else { LIGHT }))
                     .tooltip(move |w, c| component::tooltip::Tooltip::new(hint).build(w, c))
                     .on_click(cx.listener(move |s, _, _, cx| {

@@ -21,6 +21,8 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 !include "x64.nsh"
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\4dm"
 !define MUI_ABORTWARNING
+!define MUI_ICON "..\assets\4dm.ico"
+!define MUI_UNICON "..\assets\4dm.ico"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\4dm.exe"

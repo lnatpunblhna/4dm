@@ -270,8 +270,6 @@ impl Desk {
                     .h(px(if small { 82. } else { 105. }))
                     .gap(px(8.))
                     .rounded(px(15.))
-                    .border_1()
-                    .border_color(rgb(if on { tint } else { EDGE }))
                     .bg(rgb(PANEL).blend(rgb(tint).opacity(if on { 0.16 } else { 0.035 })))
                     .child(
                         row()
@@ -305,9 +303,7 @@ impl Desk {
             .px(px(21.))
             .py(px(if small { 10. } else { 16. }))
             .bg(rgb(PANEL))
-            .rounded(px(16.))
-            .border_1()
-            .border_color(rgb(EDGE));
+            .rounded(px(16.));
         for (i, (title, v)) in [
             (
                 "音高",

@@ -8,19 +8,21 @@ pub(super) enum Section {
     Screen,
     Studio,
     Game,
+    Window,
     Keys,
     Plugins,
     Updates,
 }
 
 impl Section {
-    fn all() -> [Self; 8] {
+    fn all() -> [Self; 9] {
         [
             Self::Account,
             Self::Audio,
             Self::Screen,
             Self::Studio,
             Self::Game,
+            Self::Window,
             Self::Keys,
             Self::Plugins,
             Self::Updates,
@@ -68,6 +70,13 @@ impl Section {
                 "gamepad-2",
                 0x8a427b,
                 Art::Wave,
+            ),
+            Self::Window => Scene::new(
+                "窗口行为",
+                "选择点击关闭按钮或按 Alt + F4 时的操作。",
+                "monitor",
+                0x41438b,
+                Art::Layers,
             ),
             Self::Keys => Scene::new(
                 "快捷键",
@@ -189,10 +198,8 @@ impl Desk {
                                     .absolute()
                                     .right(px(5.))
                                     .bottom(px(5.))
-                                    .size(px(23.))
+                                    .size(px(16.))
                                     .rounded_full()
-                                    .border_4()
-                                    .border_color(rgb(PANEL))
                                     .bg(rgb(if self.online { MINT } else { RED })),
                             ),
                     )
@@ -251,8 +258,6 @@ impl Desk {
                     .px(px(18.))
                     .rounded(px(16.))
                     .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(EDGE))
                     .child(
                         row()
                             .size(px(43.))
@@ -284,8 +289,6 @@ impl Desk {
                         col()
                             .rounded(px(16.))
                             .bg(rgb(PANEL))
-                            .border_1()
-                            .border_color(rgb(EDGE))
                             .px(px(21.))
                             .child(
                                 row()
@@ -310,8 +313,6 @@ impl Desk {
                                     row()
                                         .gap(px(12.))
                                         .h(px(60.))
-                                        .border_t_1()
-                                        .border_color(rgb(EDGE))
                                         .child(chip("password", "lock", "修改密码").on_click(
                                             cx.listener(|s, _, w, cx| {
                                                 s.open(Dialog::Password, w, cx)
@@ -330,7 +331,7 @@ impl Desk {
                                 )
                             })
                             .child(
-                                row().h(px(60.)).border_t_1().border_color(rgb(EDGE)).child(
+                                row().h(px(60.)).child(
                                     quiet_button("logout")
                                         .px(px(7.))
                                         .h(px(34.))
@@ -349,11 +350,12 @@ impl Desk {
         let compact = f32::from(size.height) < 800.;
         let narrow = f32::from(size.width) < 1160.;
         let scene = self.section.scene(self.audio.prefs.volumes);
-        let step = if compact { 41. } else { 47. };
-        let group = if compact { 32. } else { 42. };
+        let step = if compact { 40. } else { 46. };
+        let group = if compact { 32. } else { 38. };
         let offset = |i: usize| {
             i as f32 * step
-                + group * (1. + (i >= 1) as u8 as f32 + (i >= Section::Keys as usize) as u8 as f32)
+                + group
+                    * (1. + (i >= 1) as u8 as f32 + (i >= Section::Window as usize) as u8 as f32)
         };
         let idx = self.motion.row.floor() as usize;
         let top = offset(idx) + (offset(idx + 1) - offset(idx)) * self.motion.row.fract();
@@ -381,10 +383,10 @@ impl Desk {
                 ),
         );
         for (i, section) in Section::all().into_iter().enumerate() {
-            if let Some(label) = match i {
-                0 => Some("我的账号"),
-                1 => Some("语音与游戏"),
-                5 => Some("应用设置"),
+            if let Some(label) = match section {
+                Section::Account => Some("我的账号"),
+                Section::Audio => Some("语音与游戏"),
+                Section::Window => Some("应用设置"),
                 _ => None,
             } {
                 menu = menu.child(
@@ -424,8 +426,6 @@ impl Desk {
             .px(px(16.))
             .py(px(if compact { 12. } else { 22. }))
             .bg(rgb(0x161725))
-            .border_r_1()
-            .border_color(rgb(EDGE))
             .child(
                 row()
                     .h(px(48.))
@@ -476,6 +476,9 @@ impl Desk {
         let mut content = col().gap(px(if compact { 12. } else { 17. }));
         content = match self.section {
             Section::Account => self.account_page(compact, cx),
+            Section::Window => content
+                .child(bold("关闭窗口时", 16., WHITE))
+                .child(self.close_settings.clone()),
             Section::Studio => self.studio_page(compact, cx),
             Section::Audio => {
                 if let Some(Dialog::Device(input)) = self.modal {
@@ -643,13 +646,10 @@ impl Desk {
                             .gap(px(7.))
                             .child(text(label, 14., LIGHT))
                             .child(fill())
-                            .children(keys.split_whitespace().map(|k| {
-                                badge(k, WHITE, BUTTON)
-                                    .py(px(5.))
-                                    .px(px(11.))
-                                    .border_b_2()
-                                    .border_color(rgb(0x454967))
-                            })),
+                            .children(
+                                keys.split_whitespace()
+                                    .map(|k| badge(k, WHITE, BUTTON).py(px(5.)).px(px(11.))),
+                            ),
                     );
                 }
                 content
@@ -660,7 +660,7 @@ impl Desk {
         }
         let simple = matches!(
             self.section,
-            Section::Account | Section::Audio | Section::Studio
+            Section::Account | Section::Audio | Section::Studio | Section::Window
         );
         let header = row()
             .gap(px(12.))
@@ -728,14 +728,7 @@ impl Desk {
                         )
                         .child(self.motion.art(scene.art)),
                 )
-                .child(
-                    content
-                        .p(px(21.))
-                        .rounded(px(17.))
-                        .bg(rgb(PANEL))
-                        .border_1()
-                        .border_color(rgb(EDGE)),
-                );
+                .child(content.p(px(21.)).rounded(px(17.)).bg(rgb(PANEL)));
         }
         let page = col()
             .flex_1()
@@ -774,8 +767,6 @@ impl Desk {
                     .max_h(px(875.))
                     .items_start()
                     .bg(rgb(BG))
-                    .border_1()
-                    .border_color(rgb(EDGE))
                     .rounded(px(23.))
                     .overflow_hidden()
                     .child(sidebar.rounded_l(px(23.)))

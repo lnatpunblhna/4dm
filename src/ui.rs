@@ -1,3 +1,4 @@
+pub(crate) mod close;
 use super::*;
 use gpui_kit::{
     component::{Icon, input::Input},
@@ -6,7 +7,7 @@ use gpui_kit::{
 
 const BG: u32 = 0x10111c;
 const PANEL: u32 = 0x181a29;
-const EDGE: u32 = 0x2a2d41;
+const SPEAKING: u32 = 0x1b493f;
 const WHITE: u32 = 0xf2f3ff;
 const LIGHT: u32 = 0xd8daee;
 const SOFT: u32 = 0x9ea3bf;
@@ -37,6 +38,15 @@ fn text(s: impl Into<SharedString>, size: f32, color: u32) -> Div {
 }
 fn bold(s: impl Into<SharedString>, size: f32, color: u32) -> Div {
     text(s, size, color).font_weight(FontWeight::SEMIBOLD)
+}
+fn app_icon() -> Img {
+    static LOGO: std::sync::LazyLock<Arc<Image>> = std::sync::LazyLock::new(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Svg,
+            include_bytes!("../assets/4dm.svg").to_vec(),
+        ))
+    });
+    img(Arc::clone(&LOGO)).size(px(19.))
 }
 fn icon(s: &str, size: f32, color: u32) -> Icon {
     Icon::default()
@@ -78,20 +88,6 @@ fn badge(label: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
         .py(px(2.))
         .bg(rgb(bg))
         .child(bold(label, 11., fg))
-}
-fn quit_button() -> Stateful<Div> {
-    quiet_button("exit-4dm")
-        // Exclude the button from the parent title bar's native drag region.
-        .occlude()
-        .h(px(26.))
-        .px(px(9.))
-        .child(icon("power", 14., SOFT))
-        .child(text("退出程序", 12., SOFT))
-        .tooltip(|w, c| {
-            component::tooltip::Tooltip::new("退出 4dm 并结束通话。点 × 仅最小化到任务栏。")
-                .build(w, c)
-        })
-        .on_click(|_, _, cx| cx.quit())
 }
 fn bars(color: u32) -> Div {
     row().gap(px(2.)).children(
@@ -180,8 +176,6 @@ impl ClassicRoom {
                     .pl(px(15.))
                     .pr(px(11.))
                     .my(px(5.))
-                    .border_l_1()
-                    .border_color(rgb(0x35383d))
                     .gap(px(13.));
                 for &j in self.members.keys() {
                     people = people.child(
@@ -213,15 +207,11 @@ impl ClassicRoom {
             .h_full()
             .flex_shrink_0()
             .bg(rgb(PANEL))
-            .border_r_1()
-            .border_color(rgb(EDGE))
             .child(
                 row()
                     .h(px(64.))
                     .px(px(22.))
                     .gap(px(11.))
-                    .border_b_1()
-                    .border_color(rgb(EDGE))
                     .child(
                         row()
                             .size(px(33.))
@@ -247,8 +237,7 @@ impl ClassicRoom {
                         s.child(
                             button("lobby")
                                 .h(px(42.))
-                                .border_1()
-                                .border_color(rgb(0x393c43))
+                                .bg(rgb(BUTTON))
                                 .child(icon("radio", 18., MINT))
                                 .child(bold("返回房间大厅", 13., WHITE))
                                 .on_click(cx.listener(|s, _, win, cx| {
@@ -267,8 +256,6 @@ impl ClassicRoom {
             .child(
                 row()
                     .h(px(80.))
-                    .border_t_1()
-                    .border_color(rgb(EDGE))
                     .gap(px(11.))
                     .px(px(19.))
                     .child(self.avatar(me, 38.))
@@ -334,8 +321,6 @@ impl ClassicRoom {
             .w_full()
             .flex_shrink_0()
             .h(px(64.))
-            .border_b_1()
-            .border_color(rgb(EDGE))
             .px(px(23.))
             .gap(px(11.))
             .child(icon("volume-2", 22., MINT))
@@ -348,8 +333,7 @@ impl ClassicRoom {
                 18.,
                 WHITE,
             ))
-            .child(div().h(px(16.)).w(px(1.)).bg(rgb(0x393d43)).mx(px(5.)))
-            .child(icon("users", 16., SOFT))
+            .child(icon("users", 16., SOFT).ml(px(10.)))
             .child(text(format!("{n}"), 14., LIGHT))
             .child(text(elapsed, 13., SOFT).ml(px(5.)))
             .child(fill())
@@ -494,9 +478,11 @@ impl ClassicRoom {
                     .relative()
                     .h(px(if small { 108. } else { 132. }))
                     .rounded(px(13.))
-                    .bg(rgb(TINT[i % TINT.len()]))
-                    .border_2()
-                    .border_color(rgb(if active { MINT } else { TINT[i % TINT.len()] }))
+                    .bg(rgb(if active {
+                        SPEAKING
+                    } else {
+                        TINT[i % TINT.len()]
+                    }))
                     .justify_center()
                     .items_center()
                     .gap(px(9.))
@@ -506,7 +492,7 @@ impl ClassicRoom {
                             .gap(px(7.))
                             .max_w_full()
                             .px(px(7.))
-                            .child(bold(name, 13., WHITE).truncate())
+                            .child(bold(name, 13., if active { MINT } else { WHITE }).truncate())
                             .child(self.status_icon(i)),
                     )
                     .when(self.source_id() == Some(i), |s| {
@@ -616,7 +602,7 @@ impl ClassicRoom {
                     })),
             );
         }
-        controls
+        controls.child(close::settings_button(&self.close_settings))
     }
     fn chat_panel(&self, cx: &mut Context<Self>) -> Div {
         let mut log = col()
@@ -661,15 +647,11 @@ impl ClassicRoom {
             .flex_shrink_0()
             .bg(rgb(PANEL))
             .w(px(300.))
-            .border_l_1()
-            .border_color(rgb(EDGE))
             .child(
                 row()
                     .h(px(64.))
                     .flex_shrink_0()
                     .px(px(19.))
-                    .border_b_1()
-                    .border_color(rgb(EDGE))
                     .gap(px(10.))
                     .child(icon("message-circle", 19., LIGHT))
                     .child(bold("房间聊天", 16., WHITE))
@@ -768,8 +750,6 @@ impl ClassicRoom {
             .w(px(426.))
             .p(px(24.))
             .rounded(px(18.))
-            .border_1()
-            .border_color(rgb(0x393c43))
             .bg(rgb(PANEL))
             .gap(px(17.))
             .child(
@@ -944,20 +924,16 @@ impl Render for ClassicRoom {
             .text_color(rgb(WHITE))
             .font_family("Microsoft YaHei UI")
             .child(
-                TitleBar::new()
-                    .bg(rgb(0x141619))
-                    .border_color(rgb(EDGE))
-                    .child(
-                        row()
-                            .gap(px(10.))
-                            .pl(px(5.))
-                            .child(icon("audio-lines", 16., MINT))
-                            .child(text("4dm  语音空间", 12., LIGHT))
-                            .child(quit_button())
-                            .when(self.joined && self.room.is_none(), |r| {
-                                r.child(badge("演示模式", LIGHT, BUTTON))
-                            }),
-                    ),
+                TitleBar::new().bg(rgb(0x141619)).border_0().child(
+                    row()
+                        .gap(px(10.))
+                        .pl(px(5.))
+                        .child(app_icon())
+                        .child(text("4dm  语音空间", 12., LIGHT))
+                        .when(self.joined && self.room.is_none(), |r| {
+                            r.child(badge("演示模式", LIGHT, BUTTON))
+                        }),
+                ),
             )
             .child(
                 row()
@@ -999,9 +975,7 @@ fn field(state: &Entity<InputState>, glyph: &str, busy: bool) -> Div {
         .h(px(50.))
         .w_full()
         .rounded(px(11.))
-        .border_1()
-        .border_color(rgb(0x3d4261))
-        .bg(rgb(0x14182d))
+        .bg(rgb(BUTTON))
         .child(icon(glyph, 19., SOFT))
         .child(fill().child(Input::new(state).appearance(false).readonly(busy)))
 }
@@ -1047,7 +1021,12 @@ impl ClassicRoom {
         let mut form = col().w(px(372.)).gap(px(16.));
         if let Some(address) = &self.endpoint {
             form = form
-                .child(bold("语音大厅", 28., WHITE))
+                .child(
+                    row()
+                        .child(bold("语音大厅", 28., WHITE))
+                        .child(fill())
+                        .child(close::settings_button(&self.close_settings)),
+                )
                 .child(
                     row()
                         .gap(px(9.))
@@ -1087,10 +1066,8 @@ impl ClassicRoom {
                 .child(
                     row()
                         .my(px(5.))
-                        .gap(px(13.))
-                        .child(fill().h(px(1.)).bg(rgb(EDGE)))
-                        .child(text("或使用邀请码", 13., SOFT))
-                        .child(fill().h(px(1.)).bg(rgb(EDGE))),
+                        .justify_center()
+                        .child(text("或使用邀请码", 13., SOFT)),
                 )
                 .child(field(&self.code, "key-round", busy))
                 .child(
@@ -1131,7 +1108,12 @@ impl ClassicRoom {
                     col()
                         .gap(px(8.))
                         .mb(px(19.))
-                        .child(bold("连接服务器", 29., WHITE))
+                        .child(
+                            row()
+                                .child(bold("连接服务器", 29., WHITE))
+                                .child(fill())
+                                .child(close::settings_button(&self.close_settings)),
+                        )
                         .child(text(
                             if settings::FIXED {
                                 "连接指定服务器，进入语音大厅。"
@@ -1191,15 +1173,7 @@ fn cover(form: Div) -> Div {
         .items_center()
         .justify_center()
         .gap(px(21.))
-        .child(
-            col()
-                .bg(rgb(PANEL))
-                .rounded(px(20.))
-                .border_1()
-                .border_color(rgb(EDGE))
-                .p(px(32.))
-                .child(form),
-        )
+        .child(col().bg(rgb(PANEL)).rounded(px(20.)).p(px(32.)).child(form))
         .child(row().gap(px(7.)).child(icon("info", 14., SOFT)).child(text(
             "服务器连接未加密，请使用可信网络。",
             12.,

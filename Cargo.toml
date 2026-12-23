@@ -2,7 +2,7 @@
 license = "MIT"
 repository = "https://github.com/lnatpunblhna/4dm"
 name = "fourdm"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 
 [[bin]]
@@ -33,10 +33,14 @@ gpui-kit = "1"
 cpal = "0.16"
 image = {version="0.25", default-features=false, features=["jpeg","png"]}
 uuid = {version="1", features=["v4"]}
-windows-sys = {version="0.61", features=["Win32_Graphics_Gdi","Win32_UI_WindowsAndMessaging","Win32_Security_Credentials"]}
+raw-window-handle = "0.6"
+windows-sys = {version="0.61", features=["Win32_Graphics_Gdi","Win32_UI_Shell","Win32_UI_WindowsAndMessaging","Win32_Security_Credentials"]}
 
 rust-embed = {version="8",features=["debug-embed"]}
 jiff = "0.2"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
 
 [profile.dev.package.image]
 opt-level = 2

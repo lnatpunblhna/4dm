@@ -520,9 +520,9 @@ impl Desk {
         let mid = id(quote);
         let base = row()
             .min_w_0()
-            .border_l_2()
-            .border_color(rgb(0x4a8c7c))
-            .pl(px(9.))
+            .rounded(px(6.))
+            .bg(rgb(BUTTON))
+            .px(px(9.))
             .gap(px(7.));
         if mid == 0 {
             return base.child(text("原消息已删除", 13., SOFT));

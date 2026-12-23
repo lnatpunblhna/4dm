@@ -378,8 +378,6 @@ fn illustration(art: Art, elapsed: f32) -> Div {
                         .w(px(88.))
                         .h(px(72.))
                         .rounded(px(14.))
-                        .border_1()
-                        .border_color(rgba(0xffffff70))
                         .bg(rgb(color).opacity(0.65))
                         .opacity(p)
                         .child(disk(22., 22., 6., rgba(0xffffffce))),

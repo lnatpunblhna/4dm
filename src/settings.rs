@@ -77,6 +77,38 @@ pub fn save_updates(on: bool) -> io::Result<()> {
         if on { "on" } else { "off" },
     )
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CloseAction {
+    #[default]
+    Ask,
+    Tray,
+    Exit,
+}
+
+impl CloseAction {
+    pub fn load() -> Self {
+        profile()
+            .map(|root| Self::load_at(&root.join("4dm/close.json")))
+            .unwrap_or_default()
+    }
+
+    fn load_at(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|data| serde_json::from_str(&data).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(self) -> io::Result<()> {
+        save_at(
+            &profile()?.join("4dm/close.json"),
+            &serde_json::to_string(&self)?,
+        )
+    }
+}
+
 pub fn save(addr: &str) -> io::Result<()> {
     if FIXED {
         return Ok(());
@@ -154,6 +186,19 @@ impl Sound {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn close_action_defaults_to_asking_and_can_be_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("close.json");
+        assert_eq!(CloseAction::load_at(&path), CloseAction::Ask);
+        for action in [CloseAction::Tray, CloseAction::Exit, CloseAction::Ask] {
+            save_at(&path, &serde_json::to_string(&action).unwrap()).unwrap();
+            assert_eq!(CloseAction::load_at(&path), action);
+        }
+        save_at(&path, r#""unknown""#).unwrap();
+        assert_eq!(CloseAction::load_at(&path), CloseAction::Ask);
+    }
+
     #[test]
     fn legacy_preferences_are_read_per_file_without_overwriting_them() {
         let root = env::temp_dir().join(format!("4dm-{}", uuid::Uuid::new_v4()));

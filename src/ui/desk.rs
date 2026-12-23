@@ -197,6 +197,7 @@ impl Data {
 }
 
 pub struct Desk {
+    close_settings: Entity<close::CloseSettings>,
     page: Page,
     client: Client,
     user: V,
@@ -339,6 +340,7 @@ impl Desk {
             Plugins::default()
         });
         let mut s = Self {
+            close_settings: close::install(win, cx),
             page: if settings::FIXED {
                 Page::Login
             } else {
@@ -1033,13 +1035,7 @@ fn label_role(role: &str) -> &'static str {
     }
 }
 fn section() -> Div {
-    row()
-        .h(px(63.))
-        .flex_shrink_0()
-        .border_b_1()
-        .border_color(rgb(EDGE))
-        .gap(px(10.))
-        .px(px(17.))
+    row().h(px(63.)).flex_shrink_0().gap(px(10.)).px(px(17.))
 }
 fn initials(name: &str) -> String {
     name.chars()
@@ -1080,7 +1076,12 @@ impl Desk {
                     .justify_center()
                     .child(icon(ico, 25., ACCENT)),
             )
-            .child(bold(title, 29., WHITE));
+            .child(
+                row()
+                    .child(bold(title, 29., WHITE))
+                    .child(fill())
+                    .child(close::settings_button(&self.close_settings)),
+            );
         if is_addr {
             form = form
                 .child(text("输入 4dm 服务端地址，进入你的社区。", 15., LIGHT).mb(px(14.)))
@@ -1232,9 +1233,12 @@ impl Desk {
                 button(("server", n as usize))
                     .size(px(45.))
                     .rounded(px(if chosen { 13. } else { 23. }))
-                    .bg(rgb(TINT[index]))
-                    .when(chosen, |s| s.border_2().border_color(rgb(ACCENT)))
-                    .child(bold(initials(&name), 17., COLORS[index]))
+                    .bg(rgb(if chosen { SELECTED } else { TINT[index] }))
+                    .child(bold(
+                        initials(&name),
+                        17.,
+                        if chosen { WHITE } else { COLORS[index] },
+                    ))
                     .relative()
                     .when(unread(v) > 0, |b| {
                         b.child(
@@ -1282,7 +1286,6 @@ impl Desk {
             )
             .when(self.inbox.enabled, |rail| rail.child(self.inbox_button(cx)))
             .child(self.studio_button("open-studio", cx))
-            .child(div().w(px(30.)).h(px(1.)).bg(rgb(EDGE)))
             .child(
                 servers.child(
                     button("add-server")
@@ -1365,12 +1368,7 @@ impl Desk {
                             .justify_start()
                             .px(px(11.))
                             .gap(px(10.))
-                            .when(selected, |s| {
-                                s.bg(rgb(SELECTED))
-                                    .border_l_2()
-                                    .border_color(rgb(ACCENT))
-                                    .pl(px(9.))
-                            })
+                            .when(selected, |s| s.bg(rgb(SELECTED)))
                             .child(icon(glyph, 17., fg))
                             .child(bold(st(ch, "name"), 14., fg).truncate().flex_1())
                             .when(unread(ch) > 0, |b| b.child(unread_badge(unread(ch))))
@@ -1470,8 +1468,6 @@ impl Desk {
             .h_full()
             .flex_shrink_0()
             .bg(rgb(PANEL))
-            .border_r_1()
-            .border_color(rgb(EDGE))
             .child(header)
             .child(area);
         if let Some(call) = &self.call {
@@ -1482,8 +1478,6 @@ impl Desk {
                 .h(px(74.))
                 .px(px(15.))
                 .gap(px(11.))
-                .border_t_1()
-                .border_color(rgb(EDGE))
                 .child(self.avatar(id(&self.user), 37.))
                 .child(
                     col()
@@ -1634,8 +1628,6 @@ impl Desk {
             .h_full()
             .flex_shrink_0()
             .bg(rgb(PANEL))
-            .border_l_1()
-            .border_color(rgb(EDGE))
             .child(section().child(icon("users", 17., SOFT)).child(bold(
                 format!("成员  {}", self.data.members.len()),
                 15.,
@@ -1658,8 +1650,6 @@ impl Desk {
                 .flex_shrink_0()
                 .h(px(64.))
                 .gap(px(12.))
-                .border_b_1()
-                .border_color(rgb(EDGE))
                 .child(self.portrait(v, 38.))
                 .child(bold(st(v, "name"), 15., WHITE).flex_1().truncate())
                 .when(unread(v) > 0, |b| b.child(unread_badge(unread(v))));
@@ -2185,8 +2175,6 @@ impl Desk {
                     .my(px(17.))
                     .px(px(10.))
                     .rounded(px(16.))
-                    .border_1()
-                    .border_color(rgb(0x464d75))
                     .bg(rgb(BUTTON))
                     .gap(px(8.))
                     .flex_shrink_0()
@@ -2333,8 +2321,6 @@ impl Desk {
             .w(px(if d == Dialog::Inbox { 736. } else { 440. }))
             .p(px(24.))
             .rounded(px(19.))
-            .border_1()
-            .border_color(rgb(0x3d4261))
             .bg(rgb(PANEL))
             .gap(px(16.))
             .child(row().child(bold(title, 20., WHITE)).child(fill()).child(
@@ -2567,18 +2553,14 @@ impl Render for Desk {
             .text_color(rgb(WHITE))
             .bg(rgb(BG))
             .child(
-                TitleBar::new()
-                    .bg(rgb(0x11142a))
-                    .border_color(rgb(EDGE))
-                    .child(
-                        row()
-                            .gap(px(9.))
-                            .pl(px(6.))
-                            .child(icon("audio-lines", 17., ACCENT))
-                            .child(text("4dm  社区", 12., WHITE))
-                            .child(badge(env!("CARGO_PKG_VERSION"), LIGHT, BUTTON))
-                            .child(quit_button()),
-                    ),
+                TitleBar::new().bg(rgb(0x11142a)).border_0().child(
+                    row()
+                        .gap(px(9.))
+                        .pl(px(6.))
+                        .child(app_icon())
+                        .child(text("4dm  社区", 12., WHITE))
+                        .child(badge(env!("CARGO_PKG_VERSION"), LIGHT, BUTTON)),
+                ),
             );
         let preferences = matches!(
             self.modal,
@@ -2604,8 +2586,6 @@ impl Render for Desk {
                             .flex_shrink_0()
                             .h_full()
                             .flex()
-                            .border_l_1()
-                            .border_color(rgb(EDGE))
                             .bg(rgb(PANEL))
                             .child(self.chat(cx)),
                     );

@@ -149,8 +149,6 @@ impl Station {
                     .rounded(px(32.))
                     .p(px(12.))
                     .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(EDGE))
                     .child(self.poster(side))
                     .child(
                         div()
@@ -248,8 +246,6 @@ impl Desk {
                 .relative()
                 .p(px(16.))
                 .rounded(px(15.))
-                .border_1()
-                .border_color(rgb(EDGE))
                 .bg(linear_gradient(
                     125.,
                     linear_color_stop(rgb(PANEL).blend(rgb(COLORS[i]).opacity(0.075)), 0.),
