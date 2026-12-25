@@ -14,6 +14,6 @@
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>在语音通话中说话或在变音工坊录音试听。</string>
   <key>NSScreenCaptureUsageDescription</key><string>仅在你确认共享后采集主屏幕。</string>
-  <key>NSLocalNetworkUsageDescription</key><string>连接局域网中的社区服务器与通话成员。</string>
+  <key>NSLocalNetworkUsageDescription</key><string>连接局域网中的社区服务器及其通话中继。</string>
 </dict>
 </plist>

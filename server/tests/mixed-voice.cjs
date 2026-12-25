@@ -49,6 +49,15 @@ async function run() {
         if (inbound?.totalSamplesReceived > 24000 && inbound.totalAudioEnergy > 0.00001) break;
       }
       assert(inbound?.packetsReceived >= 10 && inbound.totalAudioEnergy > 0.00001, JSON.stringify(inbound));
+      const candidateType = await page.evaluate(async () => {
+        const stats = await peer.getStats();
+        const transport = [...stats.values()].find(
+          (s) => s.type === "transport" && s.selectedCandidatePairId,
+        );
+        return stats.get(stats.get(transport.selectedCandidatePairId).localCandidateId).candidateType;
+      });
+      assert.equal(candidateType, "relay");
+      console.log("TURN relay verified");
       console.log("Received", inbound.packetsReceived, "Opus packets, energy", inbound.totalAudioEnergy);
       await click("关闭麦克风");
       await page.getByText("Desktop · 桌面端 · 已静音", { exact: true }).waitFor();

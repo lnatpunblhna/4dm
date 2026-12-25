@@ -20,7 +20,7 @@ fn main() -> io::Result<()> {
     let mut addr = None;
     let mut web = None;
     let mut origin = None;
-    let mut ice = None;
+    let mut relay = None;
     let mut db = None;
     let mut backup = None;
     let mut registration = true;
@@ -30,7 +30,7 @@ fn main() -> io::Result<()> {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "4dm-server [IP:PORT] [--web IP:PORT [--web-origin https://HOST] [--web-ice FILE]] [--db FILE] [--no-register] [--tls-cert chain.pem --tls-key key.pem]  (default 127.0.0.1:47830, 4dm.sqlite3)\n4dm-server --db FILE --backup-to NEW_FILE\n4dm-server --version"
+                    "4dm-server [IP:PORT] [--web IP:PORT [--web-origin https://HOST] [--web-relay HOST:PORT]] [--db FILE] [--no-register] [--tls-cert chain.pem --tls-key key.pem]  (default 127.0.0.1:47830, 4dm.sqlite3)\n4dm-server --db FILE --backup-to NEW_FILE\n4dm-server --version"
                 );
                 return Ok(());
             }
@@ -45,12 +45,14 @@ fn main() -> io::Result<()> {
             }
             "--no-register" => registration = false,
             "--web" => web = Some(args.next().ok_or(io::ErrorKind::InvalidInput)?),
-            "--web-ice" => {
-                ice = Some(PathBuf::from(
-                    args.next().ok_or(io::ErrorKind::InvalidInput)?,
-                ))
-            }
             "--web-origin" => origin = Some(args.next().ok_or(io::ErrorKind::InvalidInput)?),
+            "--web-relay" => relay = Some(args.next().ok_or(io::ErrorKind::InvalidInput)?),
+            "--web-ice" => {
+                args.next().ok_or(io::ErrorKind::InvalidInput)?;
+                eprintln!(
+                    "--web-ice is ignored. Calls now use the built-in relay. Use --web-relay HOST:PORT to specify its public address."
+                );
+            }
             "--tls-cert" | "--tls-key" => {
                 let value = PathBuf::from(args.next().ok_or(io::ErrorKind::InvalidInput)?);
                 if arg == "--tls-cert" {
@@ -78,7 +80,7 @@ fn main() -> io::Result<()> {
         if addr.is_some()
             || web.is_some()
             || origin.is_some()
-            || ice.is_some()
+            || relay.is_some()
             || cert.is_some()
             || key.is_some()
             || !registration
@@ -123,11 +125,11 @@ fn main() -> io::Result<()> {
         db.display()
     );
     if let Some(bind) = web {
-        server.start_web_with_ice(TcpListener::bind(bind)?, origin, ice.as_deref())?;
-    } else if origin.is_some() || ice.is_some() {
+        server.start_web_with_relay(TcpListener::bind(bind)?, origin, relay)?;
+    } else if origin.is_some() || relay.is_some() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "--web-origin and --web-ice require --web",
+            "--web-origin and --web-relay require --web",
         ));
     }
     server.run(listener)

@@ -1,6 +1,6 @@
 //! Keep the same call and WebRTC session across transient transport failures.
 use super::*;
-use crate::{client::Secure, settings::log_voice};
+use crate::{client::Tunnel, settings::log_voice};
 use fourdm_rtc::Relay;
 use fourdm_server::protocol::{RELAY_RECV, RELAY_SEND, read_datagram, write_datagram};
 use std::{io, net::Shutdown};
@@ -32,8 +32,13 @@ fn transient(error: &io::Error) -> bool {
 
 // Both directions belong to one ticket. Stop the other half on failure and
 // return the original WebRTC queues to the signaling thread for reattachment.
-fn pump(relay: &Relay, mut down: Secure, mut up: Secure, stop: &AtomicBool) -> io::Result<()> {
-    let interrupt = down.sock.try_clone()?;
+fn pump(
+    relay: &Relay,
+    mut down: Box<dyn Tunnel>,
+    mut up: Box<dyn Tunnel>,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let interrupt = down.socket().try_clone()?;
     let incoming = &relay.incoming;
     let wake = &relay.wake;
     thread::scope(|scope| {
@@ -95,7 +100,7 @@ impl Connection<'_> {
         req["voice_rules"] = V::Bool(true);
         req["to"] = json!(to);
         if op == "rtc_join" {
-            req["mixed_voice"] = V::Bool(true);
+            req["relay_only"] = V::Bool(true);
         }
         let mut data = data;
         if let Some(generation) = data.as_object_mut().and_then(|d| d.remove("generation")) {
@@ -211,6 +216,9 @@ impl Connection<'_> {
             }
             if !self.joined {
                 self.joined = true;
+                if reply["relay_only"] != true {
+                    return Err("请更新服务端以使用中继通话".into());
+                }
                 self.last_ok = Instant::now();
             }
             if self.stop.load(Ordering::Acquire) {
@@ -271,7 +279,7 @@ fn rejected(stage: &str, reason: &str) -> String {
 pub(super) fn signaling(
     client: Client,
     mut destination: V,
-    relay: Option<Relay>,
+    relay: Relay,
     stop: Arc<AtomicBool>,
     out: Receiver<(Id, V)>,
     input: Sender<Result<V, String>>,
@@ -287,7 +295,7 @@ pub(super) fn signaling(
         last_ok: Instant::now(),
         recovering: false,
     };
-    if let Err(e) = link.run(relay, out, &input)
+    if let Err(e) = link.run(Some(relay), out, &input)
         && !link.stop.load(Ordering::Acquire)
     {
         let _ = input.send(Err(e));

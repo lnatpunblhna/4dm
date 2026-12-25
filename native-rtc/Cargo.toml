@@ -10,9 +10,7 @@ version = "0.7.0"
 [dependencies]
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
 serde_json = "1"
-if-addrs = "0.15"
-mio = { version = "1", features = ["os-poll","net"] }
-socket2 = "0.6"
+mio = { version = "1", features = ["os-poll"] }
 
 [profile.dev]
 debug=0

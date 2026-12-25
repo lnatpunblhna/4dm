@@ -387,9 +387,7 @@ impl Desk {
                     })
                     .when(!p.connected, |s| {
                         s.child(text(
-                            if p.web && !c.live.web_direct {
-                                "等待允许直连"
-                            } else if c.started.elapsed().as_secs() > 12 {
+                            if c.started.elapsed().as_secs() > 12 {
                                 "等待网络连接"
                             } else {
                                 "连接中…"
@@ -578,7 +576,6 @@ impl Desk {
         let share = live.sharing;
         let n = live.people.len();
         let elapsed = c.started.elapsed().as_secs();
-        let has_web = live.people.values().any(|p| p.web);
         let mut area = col().flex_1().min_w_0().h_full();
         if !c.expanded {
             area = area.child(
@@ -596,12 +593,10 @@ impl Desk {
                     ))
                     .child(fill())
                     .child(text(
-                        if self.client.secure() && has_web && live.web_direct {
-                            "TLS 中继 · 网页 UDP 直连"
-                        } else if self.client.secure() {
+                        if self.client.secure() {
                             "TLS 中继"
                         } else {
-                            "UDP 直连"
+                            "TCP 中继"
                         },
                         12.,
                         MINT,
@@ -651,22 +646,6 @@ impl Desk {
             .px(px(17.))
             .pt(px(16.))
             .gap(px(13.));
-        if has_web && !live.web_direct {
-            stage = stage.child(
-                row()
-                    .gap(px(10.))
-                    .justify_center()
-                    .child(text(
-                        "网页语音需 UDP 直连，网页成员可见你的 IP 地址",
-                        13.,
-                        LIGHT,
-                    ))
-                    .child(
-                        chip("web-direct", "volume-2", "本次通话允许直连")
-                            .on_click(cx.listener(|s, _, _, _| s.command(Command::AllowWebDirect))),
-                    ),
-            );
-        }
         if live.source.is_some() {
             stage = stage.child(self.shared_screen(c, cx));
             if !c.expanded {

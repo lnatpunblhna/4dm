@@ -41,7 +41,6 @@ pub struct Person {
 }
 #[derive(Default, Clone, PartialEq)]
 pub struct Live {
-    pub web_direct: bool,
     pub restrictions: i64,
     pub people: BTreeMap<Id, Person>,
     pub source: Option<Id>,
@@ -63,7 +62,6 @@ impl Live {
     }
 }
 pub enum Command {
-    AllowWebDirect,
     Mic(bool),
     Deaf(bool),
     Share(u32, u32, usize, Option<bool>),
@@ -303,12 +301,7 @@ impl Job {
         let _ = self.tx.send(Update::Note(n.into()));
     }
     fn run(&self) -> Result<(), String> {
-        let (mut rtc, relay) = if self.client.secure() {
-            let (session, relay) = Session::relayed(self.me)?;
-            (session, Some(relay))
-        } else {
-            (Session::start(self.me)?, None)
-        };
+        let (mut rtc, relay) = Session::relayed(self.me)?;
         let destination = self.destination.clone();
         let (signals, out) = mpsc::channel();
         let (input, roster) = mpsc::channel();
@@ -319,11 +312,7 @@ impl Job {
                 let _ = updates.send(Update::Note(message.into()));
             })
         });
-        let mut current = Live {
-            web_direct: !self.client.secure(),
-            ..Live::default()
-        };
-        let mut browser: Option<Session> = None;
+        let mut current = Live::default();
         let mut sound = self.sound.clone();
         let mut voice = self.voice.clone();
         let mut scan = Instant::now();
@@ -407,8 +396,7 @@ impl Job {
                         },
                     );
                 }
-                let mut native = BTreeMap::new();
-                let mut web = BTreeMap::new();
+                let mut members = BTreeMap::new();
                 for peer in v["peers"].as_array().into_iter().flatten() {
                     let Some(id) = peer["id"].as_i64().filter(|id| *id > 0 && *id != self.me)
                     else {
@@ -416,11 +404,7 @@ impl Job {
                     };
                     let is_web = peer["web"] == true;
                     let generation = peer["generation"].as_str().unwrap_or_default().to_owned();
-                    if is_web {
-                        web.insert(id, generation.clone());
-                    } else {
-                        native.insert(id, generation.clone());
-                    }
+                    members.insert(id, (generation.clone(), is_web));
                     if current
                         .people
                         .get(&id)
@@ -447,7 +431,7 @@ impl Job {
                     });
                 }
                 current.people.retain(|id, _| {
-                    let keep = *id == self.me || native.contains_key(id) || web.contains_key(id);
+                    let keep = *id == self.me || members.contains_key(id);
                     if !keep {
                         if let Some(a) = &mut audio {
                             a.remove(*id);
@@ -457,30 +441,10 @@ impl Job {
                     }
                     keep
                 });
-                rtc.update_roster(native);
-                if web.is_empty() {
-                    browser = None;
-                } else if current.web_direct && browser.is_none() {
-                    match Session::browser(self.me) {
-                        Ok(session) => browser = Some(session),
-                        Err(e) => {
-                            current.web_direct = false;
-                            self.note(e);
-                        }
-                    }
-                }
-                if let Some(session) = &mut browser {
-                    session.update_roster(web);
-                }
+                rtc.update_roster(members);
                 for msg in v["signals"].as_array().into_iter().flatten() {
                     if let Some(from) = msg["from"].as_i64() {
-                        if current.people.get(&from).is_some_and(|p| p.web) {
-                            if let Some(session) = &mut browser {
-                                session.signal(from, msg["data"].clone());
-                            }
-                        } else {
-                            rtc.signal(from, msg["data"].clone());
-                        }
+                        rtc.signal(from, msg["data"].clone());
                     }
                 }
             }
@@ -498,7 +462,6 @@ impl Job {
                     continue;
                 }
                 match command {
-                    Command::AllowWebDirect => current.web_direct = true,
                     Command::Mic(on) => {
                         if let Some(a) = &mut audio {
                             match a.mic(on) {
@@ -609,9 +572,6 @@ impl Job {
                 current.system = a.system_enabled();
                 while let Some(mut bytes) = a.poll() {
                     bytes.insert(0, 0);
-                    if let Some(session) = &mut browser {
-                        session.send(OPUS, bytes.clone());
-                    }
                     rtc.send(OPUS, bytes);
                 }
                 if a.speaking() {
@@ -622,21 +582,8 @@ impl Job {
                 }
             }
             let mut remote_frames = vec![];
-            for i in 0..96 {
-                let mut web_event = || browser.as_mut().and_then(Session::poll).map(|e| (true, e));
-                let mut native_event = || rtc.poll().map(|e| (false, e));
-                let next = if i % 2 == 0 {
-                    native_event().or_else(web_event)
-                } else {
-                    web_event().or_else(native_event)
-                };
-                let Some((web, event)) = next else { break };
-                let id = match &event {
-                    Event::Signal(id, _) | Event::Connected(id, _) | Event::Media(id, _, _) => id,
-                };
-                if current.people.get(id).is_none_or(|p| p.web != web) {
-                    continue;
-                }
+            for _ in 0..96 {
+                let Some(event) = rtc.poll() else { break };
                 match event {
                     Event::Signal(to, data) => {
                         signals.send((to, data)).map_err(|_| "信令服务已断开")?;
@@ -768,9 +715,6 @@ impl Job {
                 };
                 let status=json!({"mic":me.mic,"share":me.sharing,"height":me.height,"codec":me.codec,"h264":h264}).to_string().into_bytes();
                 if status != previous || last_state.elapsed().as_millis() > 800 {
-                    if let Some(session) = &mut browser {
-                        session.send(STATE, json!({"mic":me.mic}).to_string().into_bytes());
-                    }
                     rtc.send(STATE, status.clone());
                     previous = status;
                     last_state = Instant::now();
@@ -890,7 +834,7 @@ mod tests {
         call_screen(false, false)
     }
     #[test]
-    fn tls_relays_native_screen_and_waits_for_web_direct_consent() {
+    fn tls_relays_native_screen_and_browser_voice() {
         call_screen(true, false)
     }
     #[test]
@@ -990,12 +934,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (mut peer, relay) = if secure {
-            let (peer, relay) = Session::relayed(b).unwrap();
-            (peer, Some(relay))
-        } else {
-            (Session::start(b).unwrap(), None)
-        };
+        let (mut peer, relay) = Session::relayed(b).unwrap();
         let (signals, out) = mpsc::channel();
         let (input, roster) = mpsc::channel();
         let leave = Arc::new(AtomicBool::new(false));
@@ -1117,7 +1056,7 @@ mod tests {
                 .unwrap();
             let request = |op| {
                 web.rpc(json!({"op":op,"channel":channel,"session":"w".repeat(32),
-                "mixed_voice":true,"voice_rules":true}))
+                "relay_only":true,"voice_rules":true}))
                     .unwrap()
             };
             assert_eq!(request("web_join")["peers"].as_array().unwrap().len(), 2);
@@ -1130,14 +1069,8 @@ mod tests {
                     && state.people.get(&id).is_some_and(|p| p.web)
                 {
                     assert!(state.people[&b].connected);
-                    assert_eq!(state.web_direct, !secure);
                     break;
                 }
-            }
-            if secure {
-                thread::sleep(Duration::from_millis(550));
-                assert_eq!(request("web_poll")["signals"], json!([]));
-                call.send(Command::AllowWebDirect);
             }
             loop {
                 let reply = request("web_poll");

@@ -6,9 +6,24 @@ use std::{
 };
 
 fn mesh(count: usize) -> Vec<Session> {
-    let mut peers: Vec<_> = (1..=count as i64)
-        .map(|n| Session::start(n).unwrap())
+    let (mut peers, relays): (Vec<_>, Vec<_>) = (1..=count as i64)
+        .map(|n| Session::relayed(n).unwrap())
+        .unzip();
+    let targets: Vec<_> = relays
+        .iter()
+        .map(|r| (r.incoming.clone(), r.wake.clone()))
         .collect();
+    for (i, relay) in relays.into_iter().enumerate() {
+        let targets = targets.clone();
+        thread::spawn(move || {
+            for (to, data) in relay.outgoing {
+                let (tx, wake) = &targets[to as usize - 1];
+                if tx.try_send((i as i64 + 1, data)).is_ok() {
+                    let _ = wake.wake();
+                }
+            }
+        });
+    }
     connect(&mut peers);
     peers
 }

@@ -11,7 +11,6 @@ const server = spawn(
     "127.0.0.1:" + (process.env.WEB_TEST_PORT || 0),
     "--db",
     ":memory:",
-    ...(process.env.WEB_TEST_ICE ? ["--web-ice", process.env.WEB_TEST_ICE] : []),
   ],
   { stdio: ["ignore", "pipe", "inherit"], windowsHide: true },
 );
@@ -112,15 +111,15 @@ async function run() {
   const b = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   for (const p of [a, b]) {
     p.setDefaultTimeout(16000);
-    await p.addInitScript((forceRelay) => {
+    await p.addInitScript(() => {
       window.links = [];
       window.RTCPeerConnection = class extends RTCPeerConnection {
         constructor(...args) {
-          super(...(forceRelay ? [{ ...args[0], iceTransportPolicy: "relay" }] : args));
+          super(...args);
           window.links.push(this);
         }
       };
-    }, !!process.env.WEB_TEST_ICE);
+    });
   }
   try {
     await register(a, "雾岛");
@@ -405,7 +404,7 @@ async function run() {
         (v) => !v.hidden && v.videoWidth > 0 && v.srcObject.getAudioTracks().length,
       ),
     );
-    if (process.env.WEB_TEST_ICE) {
+    {
       for (const p of [a, b]) {
         const local = await p.evaluate(async () => {
           const stats = await window.links.at(-1).getStats();

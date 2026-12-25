@@ -17,7 +17,9 @@ struct Web {
     origins: Vec<String>,
     requests: Arc<Semaphore>,
     auth: Arc<Semaphore>,
-    ice: serde_json::Value,
+    port: Arc<std::sync::atomic::AtomicU16>,
+    tls: bool,
+    relay_host: Option<String>,
 }
 
 type Reply = Response<Full<Bytes>>;
@@ -68,18 +70,28 @@ fn origins(port: u16, public: Option<String>) -> io::Result<Vec<String>> {
 
 impl Server {
     pub fn start_web(&self, listener: TcpListener, public: Option<String>) -> io::Result<()> {
-        self.start_web_with_ice(listener, public, None)
+        self.start_web_with_relay(listener, public, None)
     }
-    pub fn start_web_with_ice(
+    pub fn start_web_with_relay(
         &self,
         listener: TcpListener,
         public: Option<String>,
-        file: Option<&std::path::Path>,
+        relay_host: Option<String>,
     ) -> io::Result<()> {
-        let ice = match file {
-            Some(file) => parse_ice(&std::fs::read(file)?)?,
-            None => serde_json::json!([]),
-        };
+        if let Some(host) = &relay_host {
+            let authority = host
+                .parse::<hyper::http::uri::Authority>()
+                .map_err(|_| io::ErrorKind::InvalidInput)?;
+            if host.contains('@')
+                || authority.port_u16().is_none_or(|p| p == 0)
+                || authority.host().is_empty()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--web-relay requires HOST:PORT",
+                ));
+            }
+        }
         let addr = listener.local_addr()?;
         let origins = origins(addr.port(), public)?;
         listener.set_nonblocking(true)?;
@@ -90,7 +102,9 @@ impl Server {
         let web = Arc::new(Web {
             social: self.social.clone(),
             origins,
-            ice,
+            port: self.relay_port.clone(),
+            tls: self.tls.is_some(),
+            relay_host,
             requests: Arc::new(Semaphore::new(32)),
             auth: Arc::new(Semaphore::new(3)),
         });
@@ -254,7 +268,9 @@ impl Web {
         }
         let social = self.social.clone();
         let auth = self.auth.clone();
-        let ice = self.ice.clone();
+        let relay_host = self.relay_host.clone();
+        let port = self.port.load(std::sync::atomic::Ordering::Acquire);
+        let tls = self.tls;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let Ok(mut q) = serde_json::from_slice::<serde_json::Value>(&body) else {
@@ -296,7 +312,9 @@ impl Web {
             let joining = q["op"] == "web_join";
             let mut result = social.request(q);
             if joining && result["error"].is_null() {
-                result["ice_servers"] = ice;
+                result["turn"]["host"] = serde_json::json!(relay_host);
+                result["turn"]["port"] = port.into();
+                result["turn"]["tls"] = tls.into();
             }
             let Ok(bytes) = serde_json::to_vec(&result) else {
                 return reject(S::INTERNAL_SERVER_ERROR);
@@ -308,66 +326,5 @@ impl Web {
         })
         .await
         .unwrap_or_else(|_| reject(S::INTERNAL_SERVER_ERROR))
-    }
-}
-
-// Keep relay credentials out of static assets, hello, logs and failed joins.
-fn parse_ice(bytes: &[u8]) -> io::Result<serde_json::Value> {
-    let invalid = || {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Invalid --web-ice file. Expected a JSON array of STUN/TURN entries",
-        )
-    };
-    if bytes.len() > 16384 {
-        return Err(invalid());
-    }
-    let config: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-    for item in config
-        .as_array()
-        .filter(|a| a.len() <= 16)
-        .ok_or_else(invalid)?
-    {
-        let entries = match &item["urls"] {
-            serde_json::Value::Array(a) if !a.is_empty() => a.as_slice(),
-            url => std::slice::from_ref(url),
-        };
-        if item.as_object().is_none_or(|v| {
-            v.keys()
-                .any(|k| !matches!(k.as_str(), "urls" | "username" | "credential"))
-        }) {
-            return Err(invalid());
-        }
-        for url in entries {
-            let (kind, host) = url
-                .as_str()
-                .and_then(|s| s.split_once(':'))
-                .ok_or_else(invalid)?;
-            if host.is_empty()
-                || host.contains(['@', '/', '#'])
-                || host.contains(char::is_whitespace)
-                || !matches!(kind, "stun" | "turn" | "turns")
-                || (kind != "stun"
-                    && ["username", "credential"]
-                        .iter()
-                        .any(|k| item[*k].as_str().is_none_or(str::is_empty)))
-            {
-                return Err(invalid());
-            }
-        }
-    }
-    Ok(config)
-}
-
-#[test]
-fn web_ice_accepts_only_configured_ice_entries() {
-    assert!(parse_ice(br#"[{"urls":"stun:localhost:3478"},{"urls":["turn:localhost","turns:localhost:5349"],"username":"test","credential":"test"}]"#).is_ok());
-    for bad in [
-        r#"{}"#,
-        r#"[{"urls":"https://localhost"}]"#,
-        r#"[{"urls":"turn:localhost"}]"#,
-        r#"[{"urls":[] }]"#,
-    ] {
-        assert!(parse_ice(bad.as_bytes()).is_err());
     }
 }

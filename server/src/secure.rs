@@ -38,9 +38,17 @@ pub(super) fn serve(
     socket.set_read_timeout(Some(TIMEOUT))?;
     socket.set_write_timeout(Some(TIMEOUT))?;
     let conn = ServerConnection::new(config).map_err(io::Error::other)?;
-    let mut stream = StreamOwned::new(conn, socket);
-    let mut header = [0; 5];
-    stream.read_exact(&mut header)?;
+    serve_stream(StreamOwned::new(conn, socket), social, pending, false)
+}
+
+pub(super) fn serve_stream(
+    mut stream: StreamOwned<ServerConnection, TcpStream>,
+    social: &Social,
+    pending: Pending,
+    prefixed: bool,
+) -> io::Result<()> {
+    let mut header = [MAGIC[0]; 5];
+    stream.read_exact(&mut header[usize::from(prefixed)..])?;
     if &header[..4] != MAGIC {
         return Ok(());
     }
@@ -54,41 +62,52 @@ pub(super) fn serve(
             stream.flush()
         }
         RELAY_SEND | RELAY_RECV => {
-            let mut ticket = [0; 32];
-            stream.read_exact(&mut ticket)?;
-            let (tx, rx) = mpsc::sync_channel(256);
-            let receive = header[4] == RELAY_RECV;
-            let route = social
-                .calls
-                .attach(&ticket, receive.then_some(tx))
-                .ok_or(io::ErrorKind::PermissionDenied)?;
-            drop(pending);
-            stream.write_all(&[1])?;
-            stream.flush()?;
-            stream.sock.set_read_timeout(Some(IDLE_LIMIT))?;
-            if receive {
-                loop {
-                    match rx.recv_timeout(Duration::from_secs(3)) {
-                        Ok((from, data)) if social.calls.live(&route) => {
-                            write_datagram(&mut stream, from, &data)?
-                        }
-                        Ok(_) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) if social.calls.live(&route) => {
-                            write_datagram(&mut stream, 0, &[])?
-                        }
-                        Err(_) => break,
-                    }
-                }
-            } else {
-                loop {
-                    let (to, data) = read_datagram(&mut stream)?;
-                    if !social.calls.forward(&route, to, data) {
-                        break;
-                    }
-                }
-            }
-            Ok(())
+            let socket = stream.sock.try_clone()?;
+            relay(stream, &socket, social, pending, header[4])
         }
         _ => Ok(()),
     }
+}
+
+pub(super) fn relay(
+    mut stream: impl Read + Write,
+    socket: &TcpStream,
+    social: &Social,
+    pending: Pending,
+    action: u8,
+) -> io::Result<()> {
+    let mut ticket = [0; 32];
+    stream.read_exact(&mut ticket)?;
+    let (tx, rx) = mpsc::sync_channel(256);
+    let receive = action == RELAY_RECV;
+    let route = social
+        .calls
+        .attach(&ticket, receive.then_some(tx))
+        .ok_or(io::ErrorKind::PermissionDenied)?;
+    drop(pending);
+    stream.write_all(&[1])?;
+    stream.flush()?;
+    socket.set_read_timeout(Some(IDLE_LIMIT))?;
+    if receive {
+        loop {
+            match rx.recv_timeout(Duration::from_secs(3)) {
+                Ok((from, data)) if social.calls.live(&route) => {
+                    write_datagram(&mut stream, from, &data)?
+                }
+                Ok(_) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) if social.calls.live(&route) => {
+                    write_datagram(&mut stream, 0, &[])?
+                }
+                Err(_) => break,
+            }
+        }
+    } else {
+        loop {
+            let (to, data) = read_datagram(&mut stream)?;
+            if !social.calls.forward(&route, to, data) {
+                break;
+            }
+        }
+    }
+    Ok(())
 }

@@ -1,5 +1,6 @@
 //! Community service and TCP media relay for trusted networks.
 pub mod api;
+mod browser_relay;
 pub mod protocol;
 mod secure;
 pub mod social;
@@ -80,18 +81,23 @@ fn serve(
     rooms: &Rooms,
     social: &Social,
     pending: Pending,
+    prefixed: bool,
 ) -> io::Result<()> {
     socket.set_nonblocking(false)?;
     socket.set_nodelay(true)?;
     socket.set_read_timeout(Some(TIMEOUT))?;
     socket.set_write_timeout(Some(TIMEOUT))?;
-    let mut header = [0; 5];
-    socket.read_exact(&mut header)?;
+    let mut header = [MAGIC[0]; 5];
+    socket.read_exact(&mut header[usize::from(prefixed)..])?;
     if &header[..4] != MAGIC {
         return Ok(());
     }
     socket.write_all(MAGIC)?;
     let action = header[4];
+    if matches!(action, RELAY_SEND | RELAY_RECV) {
+        let handle = socket.try_clone()?;
+        return secure::relay(socket, &handle, social, pending, action);
+    }
     if action == RPC {
         socket.set_read_timeout(Some(IDLE_LIMIT))?;
         socket.set_write_timeout(Some(IDLE_LIMIT))?;
@@ -182,6 +188,7 @@ fn serve(
 
 #[derive(Clone)]
 pub struct Server {
+    relay_port: Arc<std::sync::atomic::AtomicU16>,
     rooms: Rooms,
     pending: Arc<AtomicUsize>,
     social: Arc<Social>,
@@ -200,6 +207,7 @@ impl Server {
         let mut social = Social::open(path)?;
         social.registration = registration;
         Ok(Self {
+            relay_port: Default::default(),
             rooms: Default::default(),
             pending: Default::default(),
             social: Arc::new(social),
@@ -227,27 +235,11 @@ impl Server {
                 let _ = secure::serve(socket, &social, config, pending);
                 return;
             }
-            let _ = serve(socket, &rooms, &social, pending);
+            let _ = serve(socket, &rooms, &social, pending, false);
             rooms.lock().unwrap().retain(|_, r| r.strong_count() != 0);
         });
     }
     pub fn run(&self, listener: TcpListener) -> io::Result<()> {
-        for incoming in listener.incoming() {
-            match incoming {
-                Ok(stream) => self.accept(stream),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::Interrupted
-                            | io::ErrorKind::ConnectionAborted
-                            | io::ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
+        browser_relay::listen(self, listener)
     }
 }

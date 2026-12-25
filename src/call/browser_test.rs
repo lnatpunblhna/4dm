@@ -28,13 +28,14 @@ fn browser_voice_round_trip() {
         .rpc(json!({"op":"channels","server":group["id"]}))
         .unwrap();
     let channel = &channels["items"][1]["id"];
-    let mut rtc = Session::browser(me).unwrap();
+    let (mut rtc, relay) = Session::relayed(me).unwrap();
     let (signals, out) = mpsc::channel();
     let (input, roster) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let closed = stop.clone();
     let target = json!({"channel":channel});
-    let sender = thread::spawn(move || signaling(client, target, None, closed, out, input, |_| {}));
+    let sender =
+        thread::spawn(move || signaling(client, target, relay, closed, out, input, |_| {}));
     let mut child = std::process::Command::new("node")
         .args([
             "server/tests/mixed-voice.cjs",
@@ -69,7 +70,7 @@ fn browser_voice_round_trip() {
                         assert_eq!(p["web"], true);
                         (
                             p["id"].as_i64().unwrap(),
-                            p["generation"].as_str().unwrap().to_owned(),
+                            (p["generation"].as_str().unwrap().to_owned(), true),
                         )
                     })
                     .collect(),
@@ -104,4 +105,45 @@ fn browser_voice_round_trip() {
     assert!(result.success(), "echoed {echoed} packets");
     println!("echoed {echoed} packets");
     assert!(echoed >= 10 && decoded);
+}
+
+// Both native signaling and TURN must share the production TLS listener.
+#[test]
+fn native_and_turn_share_tls_port() {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+    let chain = temp.path().join("test.pem");
+    let key = temp.path().join("test.key");
+    std::fs::write(&chain, cert.cert.pem()).unwrap();
+    std::fs::write(&key, cert.signing_key.serialize_pem()).unwrap();
+    let server = fourdm_server::Server::default()
+        .with_tls(&chain, &key)
+        .unwrap();
+    thread::spawn(move || server.run(listener));
+    let trust = crate::client::make_config(Some(chain)).unwrap();
+    let client = Client {
+        addr: format!("tls://{addr}"),
+        trust: Some(trust.clone()),
+        ..Default::default()
+    };
+    let user = client
+        .rpc(json!({"op":"register","name":"TLS","password":"test-password"}))
+        .unwrap();
+    assert!(user["id"].is_i64());
+    let conn = rustls::ClientConnection::new(trust, addr.ip().into()).unwrap();
+    let mut socket =
+        rustls::StreamOwned::new(conn, crate::room::connect(&addr.to_string()).unwrap());
+    // An empty STUN Binding request, with a known transaction ID.
+    let request = [
+        0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+    ];
+    socket.write_all(&request).unwrap();
+    socket.flush().unwrap();
+    let mut response = [0; 20];
+    socket.read_exact(&mut response).unwrap();
+    assert_eq!(&response[..2], &[1, 1]);
+    assert_eq!(&response[4..], &request[4..]);
 }

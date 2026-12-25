@@ -18,7 +18,20 @@ pub struct Client {
     pub trust: Option<Arc<ClientConfig>>,
 }
 const MAX: usize = 12 * 1024 * 1024;
-pub(crate) type Secure = StreamOwned<ClientConnection, TcpStream>;
+type Secure = StreamOwned<ClientConnection, TcpStream>;
+pub(crate) trait Tunnel: Read + Write + Send {
+    fn socket(&self) -> &TcpStream;
+}
+impl Tunnel for Secure {
+    fn socket(&self) -> &TcpStream {
+        &self.sock
+    }
+}
+impl Tunnel for TcpStream {
+    fn socket(&self) -> &TcpStream {
+        self
+    }
+}
 
 fn tls_config() -> io::Result<Arc<ClientConfig>> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
@@ -78,11 +91,15 @@ impl Client {
         crate::room::header(&mut stream, action)?;
         Ok(stream)
     }
-    pub fn tunnel(&self, action: u8, ticket: &str) -> io::Result<Secure> {
+    pub fn tunnel(&self, action: u8, ticket: &str) -> io::Result<Box<dyn Tunnel>> {
         if ticket.len() != 32 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut stream = self.tls(action)?;
+        let mut stream: Box<dyn Tunnel> = if self.secure() {
+            Box::new(self.tls(action)?)
+        } else {
+            Box::new(crate::room::handshake(&self.addr, action)?)
+        };
         stream.write_all(ticket.as_bytes())?;
         stream.flush()?;
         let mut ack = [0];
@@ -91,7 +108,7 @@ impl Client {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         stream
-            .sock
+            .socket()
             .set_read_timeout(Some(Duration::from_secs(12)))?;
         Ok(stream)
     }

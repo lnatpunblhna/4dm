@@ -41,7 +41,7 @@ def web_check(port, alice, bob, channel, thread):
     assert alice.messages(channel) == thread["items"]
     voice = next(c["id"] for c in alice.channels(alice.request("servers")["items"][0]["id"])
                  if c["kind"] == "voice")
-    seat = {"channel": voice, "session": "a" * 32, "mixed_voice": True, "voice_rules": True}
+    seat = {"channel": voice, "session": "a" * 32, "relay_only": True, "voice_rules": True}
     native = alice.request("rtc_join", **seat)
     web = post("/api", dict(seat, op="web_join"), bob.token)
     desktop_peer, = web["peers"]

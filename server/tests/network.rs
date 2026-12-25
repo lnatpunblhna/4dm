@@ -540,8 +540,9 @@ fn voice_rules_are_channel_scoped_persistent_and_apply_to_live_calls() {
     let channels = s.ok(&member, list);
     assert_eq!(channels["items"][2]["voice_restrictions"], EFFECTS);
     assert_eq!(channels["items"][0]["name"], "综合讨论");
-    let seat = |op: &str| json!({"op":op,"channel":channel,"session":"a".repeat(32),"voice_rules":true,"mixed_voice":true});
-    let legacy = json!({"op":"rtc_join","channel":channel,"session":"b".repeat(32)});
+    let seat = |op: &str| json!({"op":op,"channel":channel,"session":"a".repeat(32),"voice_rules":true,"relay_only":true});
+    let legacy =
+        json!({"op":"rtc_join","relay_only":true,"channel":channel,"session":"b".repeat(32)});
     s.deny(&member, legacy.clone());
     let mut other = legacy;
     other["channel"] = default_voice.clone();
@@ -582,13 +583,13 @@ fn voice_signals_lifecycle_and_revocation() {
     let channels = server.ok(&owner, json!({"op":"channels","server":group["id"]}));
     let channel = &channels["items"][1]["id"];
     let session = uuid::Uuid::new_v4().simple().to_string();
-    let join = json!({"op":"rtc_join","channel":channel,"session":session});
+    let join = json!({"op":"rtc_join","relay_only":true,"channel":channel,"session":session});
     let poll = json!({"op":"rtc_poll","channel":channel,"session":session});
     let signal = json!({"op":"rtc_signal","channel":channel,"session":session,"to":guest["id"],"data":{"sdp":"synthetic"}});
     server.deny(&guest, join.clone());
     server.deny(
         &owner,
-        json!({"op":"rtc_join","channel":channels["items"][0]["id"],"session":session}),
+        json!({"op":"rtc_join","relay_only":true,"channel":channels["items"][0]["id"],"session":session}),
     );
     server.ok(&owner, join.clone());
     server.ok(&guest, json!({"op":"join_server","invite":group["invite"]}));
@@ -630,8 +631,7 @@ fn six_voice_members_session_binding_and_logout() {
     let channel =
         server.ok(&users[0], json!({"op":"channels","server":group["id"]}))["items"][1]["id"]
             .clone();
-    let make =
-        |op: &str, i: usize| json!({"op":op,"channel":channel,"session":format!("{i:032x}")});
+    let make = |op: &str, i: usize| json!({"op":op,"channel":channel,"session":format!("{i:032x}"),"relay_only":true});
     for (i, u) in users.iter().enumerate() {
         if i > 0 {
             server.ok(u, json!({"op":"join_server","invite":group["invite"]}));
@@ -1004,7 +1004,7 @@ fn direct_calls_require_friendship_and_expire_with_the_invitation() {
     let other = s.register("Other");
     let sa = "a".repeat(32);
     let sb = "b".repeat(32);
-    let start = json!({"op":"rtc_join","user":b["id"],"session":sa});
+    let start = json!({"op":"rtc_join","relay_only":true,"user":b["id"],"session":sa});
     let poll = json!({"op":"rtc_poll","user":b["id"],"session":sa});
     let friends = json!({"op":"friends"});
     s.deny(&a, start.clone());
@@ -1014,7 +1014,8 @@ fn direct_calls_require_friendship_and_expire_with_the_invitation() {
     s.ok(&a, start.clone());
     let ring = s.ok(&b, friends.clone())["items"][0]["incoming_call"].clone();
     assert!(ring.is_string());
-    let mut answer = json!({"op":"rtc_join","user":a["id"],"answer":ring,"session":sb});
+    let mut answer =
+        json!({"op":"rtc_join","relay_only":true,"user":a["id"],"answer":ring,"session":sb});
     s.deny(&other, answer.clone());
     s.ok(
         &b,
@@ -1098,7 +1099,7 @@ fn scoped_permissions_persist_and_revoke_active_voice() {
     let channels = s.ok(&owner, json!({"op":"channels","server":server}));
     let ch = &channels["items"][0]["id"];
     let vc = &channels["items"][1]["id"];
-    let join = json!({"op":"rtc_join","channel":vc,"session":"f".repeat(32)});
+    let join = json!({"op":"rtc_join","relay_only":true,"channel":vc,"session":"f".repeat(32)});
     s.ok(&owner, join.clone());
     s.ok(&guest, join.clone());
     let message = s.ok(&owner, json!({"op":"send","channel":ch,"text":"公告"}));
@@ -1439,12 +1440,15 @@ fn browser_and_native_share_friend_calls_and_revoke_both_seats() {
     let b = s.register("callee");
     let sa = "a".repeat(32);
     let sb = "b".repeat(32);
-    let web = json!({"op":"web_join","user":b["id"],"session":sa,"mixed_voice":true});
+    let web = json!({"op":"web_join","user":b["id"],"session":sa,"relay_only":true});
     s.deny(&a, web.clone());
     s.ok(&a, json!({"op":"add_friend","name":"callee"}));
     s.ok(&b, json!({"op":"accept_friend","user":a["id"]}));
     s.ok(&a, web);
-    s.deny(&a, json!({"op":"rtc_join","user":b["id"],"session":sa}));
+    s.deny(
+        &a,
+        json!({"op":"rtc_join","relay_only":true,"user":b["id"],"session":sa}),
+    );
     let f = s.ok(&b, json!({"op":"friends"}));
     let friend = &f["items"][0];
     let ring = &friend["incoming_call"];
@@ -1452,7 +1456,7 @@ fn browser_and_native_share_friend_calls_and_revoke_both_seats() {
     assert_eq!(ring, &friend["web_incoming_call"]);
     let mut answer = json!({"op":"rtc_join","user":a["id"],"session":sb,"answer":ring});
     s.deny(&b, answer.clone());
-    answer["mixed_voice"] = json!(true);
+    answer["relay_only"] = json!(true);
     let joined = s.ok(&b, answer);
     assert_eq!(joined["peers"][0]["web"], true);
     let mut signal = json!({"op":"rtc_signal","user":a["id"],"session":sb,"to":a["id"],"data":{"seq":1},"generation":"stale"});
@@ -1497,7 +1501,7 @@ fn account_controls_revoke_only_intended_sessions_and_calls() {
     let group = s.ok(&me, json!({"op":"create_server","name":"test"}));
     let channels = json!({"op":"channels","server":group["id"]});
     let voice = s.ok(&me, channels.clone())["items"][1]["id"].clone();
-    let join = json!({"op":"rtc_join","channel":voice,"session":"s".repeat(32)});
+    let join = json!({"op":"rtc_join","relay_only":true,"channel":voice,"session":"s".repeat(32)});
     s.ok(&alt, join.clone());
     let change =
         json!({"op":"change_password","password":"sample-password","new_password":"new-password"});

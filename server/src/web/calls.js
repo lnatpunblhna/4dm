@@ -159,12 +159,24 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
     p.tile.fig.remove();
   }
   function peer(c, user) {
-    const pc = new RTCPeerConnection({ iceServers: c.ice });
+    const { host, port, tls, generation, credential } = c.turn;
+    const endpoint = host || location.hostname + ":" + port;
+    const pc = new RTCPeerConnection({
+      iceTransportPolicy: "relay",
+      bundlePolicy: "max-bundle",
+      iceServers: [
+        {
+          urls: (tls ? "turns:" : "turn:") + endpoint + "?transport=tcp",
+          username: generation + "." + user.generation,
+          credential,
+        },
+      ],
+    });
     const p = { id: user.id, generation: user.generation, pc, tile: tile(user.name, false) };
     c.peers.set(p.id, p);
     p.native = user.web === false;
     if (p.native) {
-      p.tile.caption.textContent = user.name + " · 等待桌面端连接";
+      p.tile.caption.textContent = user.name + " · 正在连接中继";
       pc.ondatachannel = ({ channel }) => {
         if (channel.label !== "echo/state") return channel.close();
         p.state = channel;
@@ -210,9 +222,17 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
         const done = () => {
           if (pc.iceGatheringState === "complete") finish();
         };
-        const timer = setTimeout(finish, c.ice.length ? 5500 : 3000);
+        const timer = setTimeout(finish, 5500);
         pc.addEventListener("icegatheringstatechange", done);
       });
+    if (current !== c || c.peers.get(p.id) !== p) return;
+    const candidates = pc.localDescription.sdp
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("a=candidate:"));
+    if (!candidates.length || candidates.some((line) => !line.includes(" typ relay"))) {
+      notice("无法连接语音中继，请检查服务器的 TCP 端口和证书后重新加入");
+      return;
+    }
     await signal(c, p, {
       description: pc.localDescription,
       ...(p.native ? { seq: p.seq } : media(c)),
@@ -334,13 +354,15 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
     };
     current = c;
     try {
-      const result = await request(c, "join", { answer, mixed_voice: true });
+      const result = await request(c, "join", { answer, relay_only: true });
       if (current !== c) {
         await request(c, "leave");
         return;
       }
       c.uid = result.id;
-      c.ice = result.ice_servers || [];
+      c.turn = result.turn;
+      if (!result.relay_only || !c.turn?.credential || !(c.turn.host || c.turn.port))
+        throw new Error("语音中继不可用，请检查服务端版本和端口");
       $("incoming").replaceChildren();
       c.local = tile("我 · 已静音", true);
       $("call").hidden = false;

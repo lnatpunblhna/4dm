@@ -65,9 +65,21 @@ pub(crate) struct Route {
     from: i64,
     ticket: [u8; 32],
 }
+type WebDelivery = tokio::sync::mpsc::Sender<Vec<u8>>;
+pub(crate) struct WebRoute {
+    origin: Route,
+    pub(crate) to: i64,
+    target: uuid::Uuid,
+    binding: uuid::Uuid,
+}
+impl WebRoute {
+    pub(crate) fn from(&self) -> i64 {
+        self.origin.from
+    }
+}
 struct Peer {
     web: bool,
-    mixed_voice: bool,
+    web_pipes: BTreeMap<i64, (uuid::Uuid, WebDelivery)>,
     generation: uuid::Uuid,
     ticket: String,
     sending: bool,
@@ -109,6 +121,7 @@ impl Channel {
         if !departed.is_empty() {
             for peer in self.members.values_mut() {
                 peer.inbox.discard(&departed);
+                peer.web_pipes.retain(|id, _| !departed.contains(id));
             }
         }
     }
@@ -122,7 +135,7 @@ impl Calls {
         let mut calls = self.0.lock().unwrap();
         for (&room, c) in calls.iter_mut().filter(|(_, c)| c.active()) {
             for (&from, p) in &mut c.members {
-                if p.ticket.as_bytes() != ticket || p.seen.elapsed().as_secs() >= 20 {
+                if p.web || p.ticket.as_bytes() != ticket || p.seen.elapsed().as_secs() >= 20 {
                     continue;
                 }
                 if let Some(tx) = delivery {
@@ -159,13 +172,101 @@ impl Calls {
         let Some(c) = Self::authorized(&calls, route) else {
             return false;
         };
+        Self::deliver(c, route.from, to, data);
+        true
+    }
+    fn deliver(c: &Channel, from: i64, to: i64, data: Vec<u8>) {
         if !data.is_empty()
-            && to != route.from
+            && data.len() <= 4096
+            && to != from
             && let Some(peer) = c.members.get(&to)
             && peer.seen.elapsed().as_secs() < 20
-            && let Some(tx) = &peer.delivery
         {
-            let _ = tx.try_send((route.from, data));
+            if let Some((_, tx)) = peer.web_pipes.get(&from) {
+                let _ = tx.try_send(data);
+            } else if let Some(tx) = &peer.delivery {
+                let _ = tx.try_send((from, data));
+            }
+        }
+    }
+    // A browser has one TURN allocation per remote WebRTC peer. Both
+    // generations must still be present when the allocation is bound.
+    pub(crate) fn web_route(&self, username: &str) -> Option<(WebRoute, String)> {
+        let (source, dest) = username.split_once('.')?;
+        let source = uuid::Uuid::parse_str(source).ok()?;
+        let target = uuid::Uuid::parse_str(dest).ok()?;
+        if source == target {
+            return None;
+        }
+        let calls = self.0.lock().unwrap();
+        for (&room, c) in calls.iter().filter(|(_, c)| c.active()) {
+            let Some((&from, p)) = c
+                .members
+                .iter()
+                .find(|(_, p)| p.web && p.generation == source && p.seen.elapsed().as_secs() < 20)
+            else {
+                continue;
+            };
+            let (&to, _) = c
+                .members
+                .iter()
+                .find(|(_, p)| p.generation == target && p.seen.elapsed().as_secs() < 20)?;
+            let origin = Route {
+                room,
+                from,
+                ticket: p.ticket.as_bytes().try_into().ok()?,
+            };
+            return Some((
+                WebRoute {
+                    origin,
+                    to,
+                    target,
+                    binding: uuid::Uuid::new_v4(),
+                },
+                p.ticket.clone(),
+            ));
+        }
+        None
+    }
+    pub(crate) fn bind_web(&self, route: &WebRoute, tx: WebDelivery) -> bool {
+        let mut calls = self.0.lock().unwrap();
+        if Self::authorized(&calls, &route.origin)
+            .and_then(|c| c.members.get(&route.to))
+            .is_none_or(|p| p.generation != route.target || p.seen.elapsed().as_secs() >= 20)
+        {
+            return false;
+        }
+        let c = calls.get_mut(&route.origin.room).unwrap();
+        let p = c.members.get_mut(&route.from()).unwrap();
+        // Chromium may race allocations on different network adapters.
+        // They would all advertise the same logical address. Keep the
+        // first live allocation instead of displacing the selected route.
+        if p.web_pipes
+            .get(&route.to)
+            .is_some_and(|(_, tx)| !tx.is_closed())
+        {
+            return false;
+        }
+        p.web_pipes.insert(route.to, (route.binding, tx));
+        true
+    }
+    pub(crate) fn web_live(&self, route: &WebRoute, data: Option<Vec<u8>>) -> bool {
+        let calls = self.0.lock().unwrap();
+        let Some(c) = Self::authorized(&calls, &route.origin) else {
+            return false;
+        };
+        if c.members
+            .get(&route.to)
+            .is_none_or(|p| p.generation != route.target || p.seen.elapsed().as_secs() >= 20)
+            || c.members[&route.from()]
+                .web_pipes
+                .get(&route.to)
+                .is_none_or(|(binding, tx)| *binding != route.binding || tx.is_closed())
+        {
+            return false;
+        }
+        if let Some(bytes) = data {
+            Self::deliver(c, route.from(), route.to, bytes);
         }
         true
     }
@@ -283,6 +384,9 @@ impl Calls {
         } else {
             (channel, 0)
         };
+        if op == "rtc_join" && command["relay_only"] != true {
+            return json!({"error":"通话仅支持服务器中继，请更新桌面客户端或刷新网页"});
+        }
         if op == "rtc_decline" || (op == "rtc_join" && !command["answer"].is_null()) {
             let ringing = server == 0
                 && calls.get(&channel).is_some_and(|c| {
@@ -313,16 +417,9 @@ impl Calls {
             {
                 return json!({"error":"此账号已在通话中，请退出原通话或稍后重试"});
             }
-            let mixed_voice = command["mixed_voice"] == true;
-            if members
-                .values()
-                .any(|p| p.web != web && (!mixed_voice || !p.mixed_voice))
-            {
-                return json!({"error":"跨端语音需要双方更新桌面客户端或刷新网页后重新加入"});
-            }
             members.entry(user).or_insert_with(|| Peer {
                 web,
-                mixed_voice,
+                web_pipes: Default::default(),
                 generation: uuid::Uuid::new_v4(),
                 ticket: uuid::Uuid::new_v4().simple().to_string(),
                 sending: false,
@@ -390,13 +487,16 @@ impl Calls {
                     me.delivery = None;
                 }
                 let ticket = (!web && (op == "rtc_join" || renew)).then(|| me.ticket.clone());
+                let turn = (web && op == "rtc_join").then(
+                    || json!({"generation":me.generation.to_string(),"credential":me.ticket}),
+                );
                 let signals = me.inbox.drain();
                 let peers: Vec<_> = members
                     .iter()
                     .filter(|(id, _)| **id != user)
                     .map(|(id, m)| json!({"id":id,"name":m.name,"web":m.web,"generation":m.generation.to_string()}))
                     .collect();
-                json!({"id":user,"name":auth["name"],"peers":peers,"signals":signals,"relay_ticket":ticket,"voice_restrictions":disabled})
+                json!({"id":user,"relay_only":true,"turn":turn,"name":auth["name"],"peers":peers,"signals":signals,"relay_ticket":ticket,"voice_restrictions":disabled})
             }
             _ => json!({"error":"不支持的语音操作"}),
         }
@@ -408,9 +508,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn browser_routes_are_call_scoped_and_revoked_on_rejoin() {
+        let calls = Calls::default();
+        let join = |id, channel| {
+            calls.rtc(
+                json!({"id":id,"channel":channel,"server":7}),
+                &[id as u8],
+                &json!({"op":"web_join","relay_only":true,"session":"s".repeat(32)}),
+            )
+        };
+        let a = join(1, 5);
+        let b = join(2, 5);
+        let other = join(3, 6);
+        let address = |a: &Value, b: &Value| {
+            format!(
+                "{}.{}",
+                a["turn"]["generation"].as_str().unwrap(),
+                b["turn"]["generation"].as_str().unwrap()
+            )
+        };
+        assert!(
+            calls
+                .attach(
+                    a["turn"]["credential"]
+                        .as_str()
+                        .unwrap()
+                        .as_bytes()
+                        .try_into()
+                        .unwrap(),
+                    None
+                )
+                .is_none()
+        );
+        assert!(calls.web_route(&address(&a, &other)).is_none());
+        assert!(calls.web_route(&address(&a, &a)).is_none());
+        let (ab, password) = calls.web_route(&address(&a, &b)).unwrap();
+        assert_eq!(password, a["turn"]["credential"]);
+        let (ba, _) = calls.web_route(&address(&b, &a)).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(2);
+        assert!(calls.bind_web(&ab, tx.clone()));
+        assert!(!calls.bind_web(&ab, tx));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        assert!(calls.bind_web(&ba, tx));
+        assert!(calls.web_live(&ab, Some(vec![42])));
+        assert_eq!(rx.try_recv().unwrap(), vec![42]);
+        calls.revoke("logout", &Value::Null, 2, &[2]);
+        let next = join(2, 5);
+        assert_ne!(next["turn"]["generation"], b["turn"]["generation"]);
+        assert!(calls.web_route(&address(&a, &b)).is_none());
+        assert!(!calls.web_live(&ab, Some(vec![43])));
+        assert!(!calls.web_live(&ba, None));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn relay_tickets_are_single_use_per_direction_and_revoked_on_exit() {
         let calls = Calls::default();
-        let join = json!({"op":"rtc_join","session":"s".repeat(32)});
+        let join = json!({"op":"rtc_join","relay_only":true,"session":"s".repeat(32)});
         let ticket = |uid, channel| -> [u8; 32] {
             let auth = json!({"id":uid,"channel":channel,"server":1,"name":"peer"});
             let result = calls.rtc(auth, &[uid as u8], &join);
@@ -446,7 +600,7 @@ mod tests {
     fn relay_renewal_requires_the_live_session_and_revokes_both_routes() {
         let calls = Calls::default();
         let auth = json!({"id":1,"channel":4,"server":7,"name":"peer"});
-        let mut command = json!({"op":"rtc_join","session":"a".repeat(32)});
+        let mut command = json!({"op":"rtc_join","relay_only":true,"session":"a".repeat(32)});
         let ticket = |reply: Value| -> [u8; 32] {
             reply["relay_ticket"]
                 .as_str()
@@ -487,7 +641,7 @@ mod tests {
     fn unanswered_direct_call_expires_even_if_the_caller_polls() {
         let calls = Calls::default();
         let auth = json!({"id":1,"channel":2,"server":0,"name":"caller"});
-        let mut op = json!({"op":"rtc_join","session":"s".repeat(32)});
+        let mut op = json!({"op":"rtc_join","relay_only":true,"session":"s".repeat(32)});
         calls.rtc(auth.clone(), &[1], &op);
         calls.0.lock().unwrap().get_mut(&(1, 2)).unwrap().created -=
             std::time::Duration::from_secs(46);
