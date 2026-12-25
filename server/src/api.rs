@@ -66,6 +66,8 @@ pub(crate) struct Route {
     ticket: [u8; 32],
 }
 struct Peer {
+    web: bool,
+    mixed_voice: bool,
     generation: uuid::Uuid,
     ticket: String,
     sending: bool,
@@ -175,19 +177,15 @@ impl Calls {
             };
             if f["status"] == "friend" {
                 let pair = (me.min(other), me.max(other));
-                for (room, field) in [
-                    (pair, "incoming_call"),
-                    ((-pair.0, -pair.1), "web_incoming_call"),
-                ] {
-                    if let Some(c) = calls.get(&room)
-                        && !c.answered
-                        && c.active()
-                        && c.members
-                            .get(&other)
-                            .is_some_and(|p| p.seen.elapsed().as_secs() < 20)
-                    {
-                        f[field] = json!(c.ring);
-                    }
+                if let Some(c) = calls.get(&pair)
+                    && !c.answered
+                    && c.active()
+                    && c.members
+                        .get(&other)
+                        .is_some_and(|p| p.seen.elapsed().as_secs() < 20)
+                {
+                    f["incoming_call"] = json!(c.ring);
+                    f["web_incoming_call"] = json!(c.ring);
                 }
             }
         }
@@ -201,17 +199,15 @@ impl Calls {
                 let Some(channel) = item["id"].as_i64() else {
                     continue;
                 };
-                for (id, field) in [(channel, "participants"), (-channel, "web_participants")] {
-                    let Some(room) = calls.get(&(id, 0)) else {
-                        continue;
-                    };
+                if let Some(room) = calls.get(&(channel, 0)) {
                     let ids: Vec<_> = room
                         .members
                         .iter()
                         .filter(|(_, peer)| peer.seen.elapsed().as_secs() < 20)
                         .map(|(id, _)| *id)
                         .collect();
-                    item[field] = json!(ids);
+                    item["participants"] = json!(ids);
+                    item["web_participants"] = json!(ids);
                 }
             }
         }
@@ -223,13 +219,13 @@ impl Calls {
         let mut calls = self.0.lock().unwrap();
         calls.retain(|id, channel| {
             match op {
-                "delete_channel" if id.1 == 0 && q["channel"] == id.0.abs() => return false,
+                "delete_channel" if id.1 == 0 && q["channel"] == id.0 => return false,
                 "leave_server" if q["server"] == channel.server => channel.retain(|id, _| id != me),
                 "kick" if q["server"] == channel.server => channel.retain(|id, _| q["user"] != id),
                 "remove_friend"
                     if channel.server == 0
-                        && ((id.0.abs() == me && q["user"] == id.1.abs())
-                            || (id.1.abs() == me && q["user"] == id.0.abs())) =>
+                        && ((id.0 == me && q["user"] == id.1)
+                            || (id.1 == me && q["user"] == id.0)) =>
                 {
                     return false;
                 }
@@ -260,8 +256,7 @@ impl Calls {
             channel.active()
         });
         let op = command["op"].as_str().unwrap_or_default();
-        // Browser media tracks and native data channels are incompatible.
-        // Positive IDs are reserved for native calls. DMs use two positive IDs.
+        // One seat per user. Bind the transport to the authenticated session.
         let web = op.starts_with("web_");
         let disabled = auth["voice_restrictions"].as_i64().unwrap_or_default();
         let screen_blocked = disabled & crate::social::voice_rules::SCREEN != 0;
@@ -283,12 +278,11 @@ impl Calls {
             "web_signal" => "rtc_signal",
             other => other,
         };
-        let pair = if server == 0 {
+        let channel = if server == 0 {
             (user.min(channel), user.max(channel))
         } else {
             (channel, 0)
         };
-        let channel = if web { (-pair.0, -pair.1) } else { pair };
         if op == "rtc_decline" || (op == "rtc_join" && !command["answer"].is_null()) {
             let ringing = server == 0
                 && calls.get(&channel).is_some_and(|c| {
@@ -315,11 +309,20 @@ impl Calls {
                 .members;
             if members
                 .get(&user)
-                .is_some_and(|p| p.session != session || p.login_digest != key)
+                .is_some_and(|p| p.session != session || p.login_digest != key || p.web != web)
             {
                 return json!({"error":"此账号已在通话中，请退出原通话或稍后重试"});
             }
+            let mixed_voice = command["mixed_voice"] == true;
+            if members
+                .values()
+                .any(|p| p.web != web && (!mixed_voice || !p.mixed_voice))
+            {
+                return json!({"error":"跨端语音需要双方更新桌面客户端或刷新网页后重新加入"});
+            }
             members.entry(user).or_insert_with(|| Peer {
+                web,
+                mixed_voice,
                 generation: uuid::Uuid::new_v4(),
                 ticket: uuid::Uuid::new_v4().simple().to_string(),
                 sending: false,
@@ -340,7 +343,7 @@ impl Calls {
         let members = &mut active.members;
         let Some(me) = members
             .get_mut(&user)
-            .filter(|p| p.session == session && p.login_digest == key)
+            .filter(|p| p.session == session && p.login_digest == key && p.web == web)
         else {
             return json!({"error":"通话已过期"});
         };
@@ -363,8 +366,7 @@ impl Calls {
                 let Some(dst) = members.get_mut(&to) else {
                     return json!({"error":"对方已离开"});
                 };
-                if web
-                    && !command["generation"].is_null()
+                if (web != dst.web || !command["generation"].is_null())
                     && command["generation"] != dst.generation.to_string()
                 {
                     return json!({"error":"对方已重新加入通话"});
@@ -392,13 +394,7 @@ impl Calls {
                 let peers: Vec<_> = members
                     .iter()
                     .filter(|(id, _)| **id != user)
-                    .map(|(id, m)| {
-                        let mut peer = json!({"id":id,"name":m.name});
-                        if web {
-                            peer["generation"] = json!(m.generation.to_string());
-                        }
-                        peer
-                    })
+                    .map(|(id, m)| json!({"id":id,"name":m.name,"web":m.web,"generation":m.generation.to_string()}))
                     .collect();
                 json!({"id":user,"name":auth["name"],"peers":peers,"signals":signals,"relay_ticket":ticket,"voice_restrictions":disabled})
             }

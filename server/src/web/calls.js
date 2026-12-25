@@ -1,4 +1,5 @@
-// Browser peers use audio/video transceivers. The lower ID offers once.
+// Browser pairs use audio/video transceivers, with the lower ID offering.
+// For mixed pairs the desktop offers audio and a microphone state channel.
 // Switching from camera to display uses replaceTrack, without renegotiation.
 export function browserCall({ $, el, btn, api, notice, refresh }) {
   let current = null;
@@ -94,6 +95,9 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
   function media(c) {
     return { mic: !!c.audio, source: c.source };
   }
+  function sendMic(c, p) {
+    if (p.state?.readyState === "open") p.state.send(JSON.stringify({ mic: !!c.audio }));
+  }
   async function toggle(c, device) {
     if (c !== current || c.changing) return;
     if (device === "screen" && c.screenBlocked) return;
@@ -134,7 +138,8 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
         [...c.peers.values()].map(async (p) => {
           if (!p[kind]) return;
           await p[kind].sender.replaceTrack(next);
-          await signal(c, p, media(c));
+          if (p.native) sendMic(c, p);
+          else await signal(c, p, media(c));
         }),
       );
       if (results.some((x) => x.status === "rejected")) notice("部分连接未能切换设备，请重新加入");
@@ -157,11 +162,31 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
     const pc = new RTCPeerConnection({ iceServers: c.ice });
     const p = { id: user.id, generation: user.generation, pc, tile: tile(user.name, false) };
     c.peers.set(p.id, p);
-    if (c.uid < user.id)
+    p.native = user.web === false;
+    if (p.native) {
+      p.tile.caption.textContent = user.name + " · 等待桌面端连接";
+      pc.ondatachannel = ({ channel }) => {
+        if (channel.label !== "echo/state") return channel.close();
+        p.state = channel;
+        channel.binaryType = "arraybuffer";
+        channel.onopen = () => sendMic(c, p);
+        channel.onmessage = ({ data }) => {
+          if (data.byteLength > 512 || data.length > 512) return;
+          try {
+            const state = JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data));
+            p.tile.caption.textContent = user.name + " · 桌面端" + (state.mic ? "" : " · 已静音");
+          } catch {
+            // Ignore malformed state without interrupting the media track.
+          }
+        };
+        sendMic(c, p);
+      };
+    } else if (c.uid < user.id)
       for (const k of ["audio", "video"]) p[k] = pc.addTransceiver(c[k] || k, { direction: "sendrecv" });
     const remote = new MediaStream();
     p.tile.video.srcObject = remote;
     pc.ontrack = (event) => {
+      if (p.native && event.track.kind !== "audio") return;
       remote.addTrack(event.track);
       p.tile.play();
     };
@@ -188,7 +213,24 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
         const timer = setTimeout(finish, c.ice.length ? 5500 : 3000);
         pc.addEventListener("icegatheringstatechange", done);
       });
-    await signal(c, p, { description: pc.localDescription, ...media(c) });
+    await signal(c, p, {
+      description: pc.localDescription,
+      ...(p.native ? { seq: p.seq } : media(c)),
+    });
+  }
+  async function answer(c, p, sdp) {
+    await p.pc.setRemoteDescription(sdp);
+    for (const t of p.pc.getTransceivers()) {
+      const k = t.receiver.track.kind;
+      if (p.native && k !== "audio") {
+        t.direction = "inactive";
+        continue;
+      }
+      t.direction = "sendrecv";
+      p[k] = t;
+      await t.sender.replaceTrack(c[k] || null);
+    }
+    await describe(c, p);
   }
   async function update(c, { peers, signals, voice_restrictions = 0 }) {
     if (c !== current) return;
@@ -200,7 +242,7 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
       c.local.display(false);
       for (const p of c.peers.values()) {
         p.video?.sender.replaceTrack(null).catch(() => {});
-        signal(c, p, media(c)).catch(() => {});
+        if (!p.native) signal(c, p, media(c)).catch(() => {});
       }
       notice("频道已禁用屏幕共享，已停止共享");
     }
@@ -211,7 +253,22 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
       let p = c.peers.get(user.id);
       if (!p) {
         p = peer(c, user);
-        if (c.uid < user.id) tasks.push(describe(c, p));
+        if (!p.native && c.uid < user.id) tasks.push(describe(c, p));
+      }
+      if (p.native) {
+        // A retry is a fresh ICE/DTLS association. Answer only the latest offer.
+        const offer = signals.findLast(
+          ({ from, data }) =>
+            from === user.id && data.description?.type === "offer" && Number.isSafeInteger(data.seq),
+        )?.data;
+        if (!offer) continue;
+        if (p.seq !== undefined) {
+          drop(c, user.id);
+          p = peer(c, user);
+        }
+        p.seq = offer.seq;
+        tasks.push(answer(c, p, offer.description));
+        continue;
       }
       for (const { from, data } of signals) {
         if (from !== user.id) continue;
@@ -219,20 +276,7 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
         p.tile.caption.textContent = user.name + (data.mic ? "" : " · 已静音");
         const sdp = data.description;
         if (!sdp || sdp.type !== (c.uid < from ? "answer" : "offer")) continue;
-        tasks.push(
-          (async () => {
-            await p.pc.setRemoteDescription(sdp);
-            if (sdp.type === "offer") {
-              for (const t of p.pc.getTransceivers()) {
-                const k = t.receiver.track.kind;
-                t.direction = "sendrecv";
-                p[k] = t;
-                await t.sender.replaceTrack(c[k] || null);
-              }
-              await describe(c, p);
-            }
-          })(),
-        );
+        tasks.push(sdp.type === "offer" ? answer(c, p, sdp) : p.pc.setRemoteDescription(sdp));
       }
     }
     for (const p of c.peers.values()) {
@@ -290,7 +334,7 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
     };
     current = c;
     try {
-      const result = await request(c, "join", { answer });
+      const result = await request(c, "join", { answer, mixed_voice: true });
       if (current !== c) {
         await request(c, "leave");
         return;
@@ -311,13 +355,13 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
   }
   window.addEventListener("pagehide", () => leave());
   function incoming(friends) {
-    const peer = friends.find((f) => f.web_incoming_call);
+    const peer = friends.find((f) => f.incoming_call);
     const target = $("incoming");
     if (!peer || current) {
       target.replaceChildren();
       return;
     }
-    const answer = peer.web_incoming_call;
+    const answer = peer.incoming_call;
     target.replaceChildren(
       el("strong", "stretch truncate", peer.name + " 来电"),
       btn("接听", "voice", () => join(peer, answer), "primary", "接听"),

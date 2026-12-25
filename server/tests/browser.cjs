@@ -377,24 +377,29 @@ async function run() {
     await a.waitForSelector("#call", { state: "hidden" });
     await click(a, "山野俱乐部");
     await click(a, "语音大厅");
-    await click(a, "加入网页通话");
+    await click(a, "加入语音通话");
     await b.click("#menu");
     await click(b, "山野俱乐部");
     await b.click("#menu");
     await click(b, "语音大厅");
-    await click(b, "加入网页通话");
+    await click(b, "加入语音通话");
     for (const p of [a, b]) await p.getByText("语音大厅 · 1/1 已连接").waitFor();
     await click(a, "开启麦克风");
     await click(b, "开启麦克风");
     await click(a, "开启摄像头");
-    for (const p of [a, b])
-      await p.waitForFunction(async () => {
-        const stats = await window.links.at(-1).getStats();
-        return [...stats.values()].some(
-          (s) =>
-            s.type === "inbound-rtp" && s.kind === "audio" && s.bytesReceived > 0 && s.totalAudioEnergy > 0,
-        );
-      });
+    for (const p of [a, b]) {
+      let heard = false;
+      for (let attempt = 0; !heard && attempt < 80; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 125));
+        heard = await p.evaluate(async () => {
+          const stats = await window.links.at(-1).getStats();
+          return [...stats.values()].some(
+            (s) => s.type === "inbound-rtp" && s.kind === "audio" && s.totalAudioEnergy > 0.00001,
+          );
+        });
+      }
+      assert(heard, "no incoming browser microphone audio");
+    }
     await b.waitForFunction(() =>
       [...document.querySelectorAll("video")].some(
         (v) => !v.hidden && v.videoWidth > 0 && v.srcObject.getAudioTracks().length,
@@ -430,7 +435,7 @@ async function run() {
     await click(a, "关闭共享屏幕");
     await click(a, "离开通话");
     await b.getByText("语音大厅 · 0/0 已连接").waitFor();
-    await click(a, "加入网页通话");
+    await click(a, "加入语音通话");
     await b.getByText("语音大厅 · 1/1 已连接").waitFor();
     const token = await a.evaluate(() => JSON.parse(sessionStorage.getItem("4dm")).token);
     const user = await b.evaluate(() => JSON.parse(sessionStorage.getItem("4dm")).id);

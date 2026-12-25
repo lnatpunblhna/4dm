@@ -94,6 +94,13 @@ impl Connection<'_> {
         req["op"] = json!(op);
         req["voice_rules"] = V::Bool(true);
         req["to"] = json!(to);
+        if op == "rtc_join" {
+            req["mixed_voice"] = V::Bool(true);
+        }
+        let mut data = data;
+        if let Some(generation) = data.as_object_mut().and_then(|d| d.remove("generation")) {
+            req["generation"] = generation;
+        }
         req["data"] = data;
         if renew {
             req["renew_relay"] = V::Bool(true);
@@ -148,7 +155,7 @@ impl Connection<'_> {
             match self.request("rtc_signal", to, data, false) {
                 Ok(v) => {
                     if let Some(reason) = v["error"].as_str()
-                        && reason != "对方已离开"
+                        && !matches!(reason, "对方已离开" | "对方已重新加入通话")
                     {
                         return Err(rejected("rtc_signal", reason));
                     }

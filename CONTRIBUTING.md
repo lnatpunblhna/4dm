@@ -34,7 +34,7 @@ bash build-macos.sh arm64
 bash build-macos.sh x64
 ```
 
-不传架构时默认构建本机版本。产物在 `dist-macos/`，文件名与更新器匹配。脚本默认使用本地临时签名。可通过 `MACOS_SIGN_IDENTITY` 指定签名身份。公开分发前还需完成 Developer ID 签名及 Apple 公证。CI 的 macos 任务分别上传两种架构的 DMG 和校验文件。
+不传架构时默认构建本机版本。产物在 `dist-macos/`，文件名与更新器匹配。脚本会只读挂载生成的 DMG，核对应用架构、版本、隐私权限说明、签名和 Applications 快捷方式。脚本默认使用本地临时签名。可通过 `MACOS_SIGN_IDENTITY` 指定签名身份。公开分发前还需完成 Developer ID 签名及 Apple 公证。CI 的 macos 任务分别上传两种架构的 DMG 和校验文件。
 
 ## 测试
 

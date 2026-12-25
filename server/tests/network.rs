@@ -540,8 +540,7 @@ fn voice_rules_are_channel_scoped_persistent_and_apply_to_live_calls() {
     let channels = s.ok(&member, list);
     assert_eq!(channels["items"][2]["voice_restrictions"], EFFECTS);
     assert_eq!(channels["items"][0]["name"], "综合讨论");
-    let seat =
-        |op: &str| json!({"op":op,"channel":channel,"session":"a".repeat(32),"voice_rules":true});
+    let seat = |op: &str| json!({"op":op,"channel":channel,"session":"a".repeat(32),"voice_rules":true,"mixed_voice":true});
     let legacy = json!({"op":"rtc_join","channel":channel,"session":"b".repeat(32)});
     s.deny(&member, legacy.clone());
     let mut other = legacy;
@@ -551,23 +550,26 @@ fn voice_rules_are_channel_scoped_persistent_and_apply_to_live_calls() {
         s.ok(&member, seat("rtc_join"))["voice_restrictions"],
         EFFECTS
     );
-    s.ok(&member, seat("web_join"));
+    s.deny(&member, seat("web_join"));
     s.ok(&owner, seat("web_join"));
     s.ok(&owner, edit(&channel, SCREEN | SYSTEM));
     for op in ["rtc_poll", "web_poll"] {
         let mut request = seat(op);
         request["voice_restrictions"] = json!(0);
         assert_eq!(
-            s.ok(&member, request)["voice_restrictions"],
+            s.ok(if op == "rtc_poll" { &member } else { &owner }, request)["voice_restrictions"],
             SCREEN | SYSTEM
         );
     }
     let mut signal = seat("web_signal");
-    signal["to"] = owner["id"].clone();
+    signal["to"] = member["id"].clone();
+    let roster = s.ok(&owner, seat("web_poll"));
+    assert_eq!(roster["peers"][0]["web"], false);
+    signal["generation"] = roster["peers"][0]["generation"].clone();
     signal["data"] = json!({"source":"screen"});
-    s.deny(&member, signal.clone());
+    s.deny(&owner, signal.clone());
     s.ok(&owner, edit(&channel, 0));
-    s.ok(&member, signal);
+    s.ok(&owner, signal);
     assert_eq!(s.ok(&member, seat("rtc_poll"))["voice_restrictions"], 0);
 }
 
@@ -1430,48 +1432,57 @@ fn sends_are_deduplicated_across_connections_and_restarts() {
 }
 
 #[test]
-fn browser_and_native_friend_calls_are_independent_and_both_revoked() {
+fn browser_and_native_share_friend_calls_and_revoke_both_seats() {
     let db = Database::new();
     let s = Running::start(&db.0);
     let a = s.register("caller");
     let b = s.register("callee");
     let sa = "a".repeat(32);
     let sb = "b".repeat(32);
-    let web = json!({"op":"web_join","user":b["id"],"session":sa});
+    let web = json!({"op":"web_join","user":b["id"],"session":sa,"mixed_voice":true});
     s.deny(&a, web.clone());
     s.ok(&a, json!({"op":"add_friend","name":"callee"}));
     s.ok(&b, json!({"op":"accept_friend","user":a["id"]}));
     s.ok(&a, web);
-    s.ok(&a, json!({"op":"rtc_join","user":b["id"],"session":sa}));
+    s.deny(&a, json!({"op":"rtc_join","user":b["id"],"session":sa}));
     let f = s.ok(&b, json!({"op":"friends"}));
     let friend = &f["items"][0];
-    let ring = &friend["web_incoming_call"];
-    assert!(ring.is_string() && friend["incoming_call"].is_string());
-    s.deny(
-        &b,
-        json!({"op":"web_join","user":a["id"],"session":sb,"answer":friend["incoming_call"]}),
-    );
-    let joined = s.ok(
-        &b,
-        json!({"op":"web_join","user":a["id"],"session":sb,"answer":ring}),
-    );
-    let generation = &joined["peers"][0]["generation"];
-    let mut signal = json!({"op":"web_signal","user":a["id"],"session":sb,"to":a["id"],"data":{"mic":true},"generation":"stale"});
+    let ring = &friend["incoming_call"];
+    assert!(ring.is_string());
+    assert_eq!(ring, &friend["web_incoming_call"]);
+    let mut answer = json!({"op":"rtc_join","user":a["id"],"session":sb,"answer":ring});
+    s.deny(&b, answer.clone());
+    answer["mixed_voice"] = json!(true);
+    let joined = s.ok(&b, answer);
+    assert_eq!(joined["peers"][0]["web"], true);
+    let mut signal = json!({"op":"rtc_signal","user":a["id"],"session":sb,"to":a["id"],"data":{"seq":1},"generation":"stale"});
     s.deny(&b, signal.clone());
-    signal["generation"] = generation.clone();
+    signal["generation"] = joined["peers"][0]["generation"].clone();
     s.ok(&b, signal);
-    let native_poll = json!({"op":"rtc_poll","user":b["id"],"session":sa});
+    let native_poll = json!({"op":"rtc_poll","user":a["id"],"session":sb});
     let web_poll = json!({"op":"web_poll","user":b["id"],"session":sa});
-    assert_eq!(s.ok(&a, native_poll.clone())["signals"], json!([]));
+    s.deny(
+        &a,
+        json!({"op":"rtc_poll","user":b["id"],"session":sa,"renew_relay":true}),
+    );
+    let poll = s.ok(&a, web_poll.clone());
+    assert_eq!(poll["signals"][0]["data"]["seq"], 1);
+    assert_eq!(poll["peers"][0]["web"], false);
+    assert!(poll["relay_ticket"].is_null());
+    s.ok(
+        &a,
+        json!({"op":"web_signal","user":b["id"],"session":sa,"to":b["id"],
+        "generation":poll["peers"][0]["generation"],"data":{"seq":2}}),
+    );
     assert_eq!(
-        s.ok(&a, web_poll.clone())["signals"][0]["data"]["mic"],
-        true
+        s.ok(&b, native_poll.clone())["signals"][0]["data"]["seq"],
+        2
     );
     s.ok(&a, json!({"op":"remove_friend","user":b["id"]}));
     s.ok(&a, json!({"op":"add_friend","name":"callee"}));
     s.ok(&b, json!({"op":"accept_friend","user":a["id"]}));
     s.deny(&a, web_poll);
-    s.deny(&a, native_poll);
+    s.deny(&b, native_poll);
 }
 
 #[test]

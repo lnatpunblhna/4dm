@@ -1,4 +1,4 @@
-# 4dm 1.0.4 服务端与接口
+# 4dm 1.0.5 服务端与接口
 
 ## 社区身份组权限
 
@@ -70,7 +70,8 @@ chat.example.com {
 - `--web-origin` 只接受一个 HTTPS 来源，不带路径和末尾斜杠。指定后本机 HTTP 页面也须通过该入口访问。不要直接把 HTTP 端口映射到公网。原生端的 `--tls-cert` 和 `--tls-key` 不会给网页加密。
 - 对外部署请限制注册、在反向代理配置请求限速，并避免记录 Authorization 和请求正文。允许 12 MiB 的请求体和超过 30 秒的读取超时。浏览器使用 `sessionStorage` 保存登录令牌，仅向同源服务发送。使用邀请链接的用户仍需登录并确认加入。
 - 网页 `POST /api` 接受 JSON 请求，操作字段与原生 RPC 相同，认证使用 `Authorization: Bearer <token>`。网页端只开放所需操作。`POST /watch` 接收 `channel` 或好友 `user`，以及可选的上次 `version`。权限验证通过后返回版本标识。版本相同则等待变化，最长等待 18 秒。客户端发现变化后使用 `messages` 重新读取。该接口不会返回消息内容或推进已读位置。
-- 浏览器端 `web_join`、`web_poll`、`web_signal`、`web_leave` 复用语音频道权限和会话回收机制。浏览器直接传输音视频轨道，每一对成员独立连接。网页成员列在 `web_participants`，原生端成员列在 `participants`。两个房间的信令互相隔离。网页好友通话改用 `user` 指定已确认的好友，`friends` 列表用 `web_incoming_call` 提供来电标识，原样传给 `web_join` 或 `web_decline` 的 `answer`。网页信令建议附带接收方的 `generation`，避免发送给已重连的旧连接。切到后台后浏览器可能限制采集或暂停通话。
+- 浏览器端使用 `web_join`、`web_poll`、`web_signal`、`web_leave`，与桌面端共享房间、权限、`participants` 名单和 `incoming_call` 来电标识。兼容字段 `web_participants`、`web_incoming_call` 返回同一份数据。网页好友通话用 `user` 指定好友，来电标识原样传给 `web_join` 或 `web_decline` 的 `answer`。切到后台后浏览器可能限制采集或暂停通话。
+- 跨端语音要求所有成员加入时声明 `"mixed_voice": true`，旧客户端可以继续同端通话。每个账号在同一房间只有一个席位，加入后操作前缀必须保持一致。跨端信令必须带上接收方当前的 `generation`。桌面端发出带 `description` 和 `seq` 的 SDP offer，网页应答时回传同一个 `seq`。双方使用 Opus 音频轨道传输麦克风，并通过 `echo/state` 数据通道同步开关麦。
 
 ### 网页通话中继
 
@@ -83,7 +84,7 @@ chat.example.com {
 ]
 ```
 
-仅成功加入网页通话的用户会从 HTTP 的 `web_join` 响应取得 `ice_servers`。**能加入通话的用户可以看到配置中的 TURN 凭据**。请为该实例单独分配受限账号，配置流量配额、限制中继目的地并定期轮换。不要填入管理密码或用于签发临时凭据的共享密钥。配置更新后重启服务。示例没有自动安装 TURN，也不会将媒体转发给原生客户端。可用 `WEB_TEST_ICE` 环境变量给浏览器测试指定配置文件，强制走中继并检查两端选中的候选类型。
+仅成功加入网页通话的用户会从 HTTP 的 `web_join` 响应取得 `ice_servers`。**能加入通话的用户可以看到配置中的 TURN 凭据**。请为该实例单独分配受限账号，配置流量配额、限制中继目的地并定期轮换。不要填入管理密码或用于签发临时凭据的共享密钥。配置更新后重启服务。示例没有自动安装 TURN。跨端语音需要桌面端能通过 IPv4 UDP 访问网页提供的候选地址（包括 TURN 中继地址）。可用 `WEB_TEST_ICE` 环境变量给浏览器测试指定配置文件，强制走中继并检查两端选中的候选类型。
 
 ### 容器部署
 
@@ -96,7 +97,7 @@ docker load -i 4dm-server-linux-amd64.tar.gz
 docker run -d --name fourdm --init --restart unless-stopped \
   --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
   -v fourdm-data:/data -p 127.0.0.1:47830:47830 -p 127.0.0.1:8787:8787 \
-  localhost/4dm-server:1.0.4 --web 0.0.0.0:8787
+  localhost/4dm-server:1.0.5 --web 0.0.0.0:8787
 ```
 
 Compose 停服备份示例（在仓库根目录执行）。
@@ -127,7 +128,7 @@ docker compose start server
 - 默认允许账号注册。先在受控环境注册需要的账号，再用 `--no-register` 启动可禁止新增账号，已有账号仍可登录。社区邀请码只用于加入社区。服务端没有完善的防滥用和存储配额机制，请根据部署环境限制访问和请求频率。
 - 密码使用 Argon2 存储，登录令牌仅保存摘要。TLS 保护传输链路，服务端仍可读取消息、头像和附件。
 - 数据位置相对于**启动时的工作目录**。建议使用固定绝对路径。只启动一个服务端实例管理同一数据库，因为通话状态在本进程中。备份时先停服，保留数据库及同名 `-wal`、`-shm` 文件或使用 SQLite 在线备份接口。请限制文件访问并监控磁盘空间，当前没有自动附件清理。
-- 普通模式使用 WebRTC IPv4 UDP 直连，允许旧版 ECH2 临时房间。TLS 模式通过同一端口转发 WebRTC 数据报，不支持旧版临时房间。转发采用 4dm 自有协议，未实现标准 TURN 或 SFU。
+- 普通模式使用 WebRTC IPv4 UDP 直连，允许旧版 ECH2 临时房间。TLS 模式通过同一端口转发桌面端之间的 WebRTC 数据报，不支持旧版临时房间。网页无法使用这个中继，TLS 用户在本次通话中允许直连后，桌面端才为网页成员创建独立的 UDP 连接并交换地址。转发采用 4dm 自有协议，未实现标准 TURN 或 SFU。
 
 ## TCP 请求格式
 
@@ -273,7 +274,7 @@ TLS 模式使用 `rtc_join` 返回的 `relay_ticket` 建立两个独立 TLS 流�
 
 原生端的中继流断开时，在原通话的 `rtc_poll` 中附加 `"renew_relay": true`。服务端确认登录、访问权限和通话标识仍有效后，返回新的 `relay_ticket`，同时撤销旧票据和双向路由。客户端使用新票据重建两个流，继续处理该次轮询返回的成员和信令。普通轮询不会更换票据。旧服务端可能忽略此字段，未收到新票据时需手动重新加入。客户端不会通过自动发送 `rtc_join` 恢复已结束的通话。
 
-语音频道不设固定人数上限。每对成员都需要建立 WebRTC 连接，实际可用规模取决于客户端性能和上行带宽。`peers` 为除本人之外的成员数组，元素含 `id, name`。`signals` 为排队的信令数组，元素含 `from, data`，返回时清空。建议每 500 毫秒轮询一次。20 秒未刷新会话将在下一次信令请求时回收，离开、踢出或注销时清除对应成员的未取信令。
+语音频道不设固定人数上限。每对成员都需要建立 WebRTC 连接，实际可用规模取决于客户端性能和上行带宽。`peers` 为除本人之外的成员数组，元素含 `id, name, web, generation`。`web` 标明是否为浏览器，`generation` 在重新加入后改变。`signals` 为排队的信令数组，元素含 `from, data`，返回时清空。建议每 500 毫秒轮询一次。20 秒未刷新会话将在下一次信令请求时回收，离开、踢出或注销时清除对应成员的未取信令。
 
 信令 `data` 必须是 JSON 对象，序列化后最多 65536 字节。每位接收者可缓存来自每个发送者的 8 条信令，接收队列的总预算为 6 MiB，每条计入 96 字节额外开销。每个发送者的消息按发送顺序交付。收到 `{"ok":true,"retry":true}` 表示该条信令未入队，客户端应在接收者下次轮询后重试，或等待 WebRTC 重新发起协商。
 
@@ -297,3 +298,5 @@ python server/tests/inbox_bench.py target/release/4dm-server.exe
 网页端到端测试见 `server/tests/browser.cjs`。使用 Node.js 和可通过 `NODE_PATH` 加载的 playwright-core，设置 `CHROMIUM` 为本机 Chrome 或 Edge 路径后运行 `node server/tests/browser.cjs target/debug/4dm-server`，Windows 可在末尾加 `.exe`。测试使用独立内存库、两个浏览器上下文、模拟采集设备和手机尺寸视口。容器测试见 `server/tests/container_smoke.py`，只在专用测试卷执行。
 
 在仓库根目录运行 `cargo test --locked -p fourdm-server`。测试通过回环地址和临时数据库验证 API，覆盖六人语音频道的加入、互发信令、退出重连以及 17 人临时房间的名单同步和编号复用。测试不修改运行中的服务端数据，也不会调用麦克风或截取屏幕。
+
+在桌面端开发环境安装 Node.js、`playwright-core` 和 Chrome 后，运行 `cargo test --locked -p fourdm browser_voice_round_trip -- --ignored --nocapture` 可测试跨端语音。也可设置 `CHROMIUM` 指向 Edge 或 Chromium 可执行文件。测试使用浏览器模拟麦克风，检查 Rust 端解码、音频回传、开关麦和退出重进。

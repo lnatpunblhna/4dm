@@ -2,7 +2,7 @@
 license = "MIT"
 repository = "https://github.com/lnatpunblhna/4dm"
 name = "fourdm"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2024"
 
 [[bin]]

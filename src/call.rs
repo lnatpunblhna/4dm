@@ -16,6 +16,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(test)]
+mod browser_test;
 mod network;
 use network::signaling;
 
@@ -26,6 +28,8 @@ const STATE: u8 = 3;
 type FrameSlot = Arc<Mutex<Option<(Id, Picture)>>>;
 #[derive(Default, Clone, PartialEq)]
 pub struct Person {
+    pub web: bool,
+    generation: String,
     pub name: String,
     pub mic: bool,
     pub connected: bool,
@@ -37,6 +41,7 @@ pub struct Person {
 }
 #[derive(Default, Clone, PartialEq)]
 pub struct Live {
+    pub web_direct: bool,
     pub restrictions: i64,
     pub people: BTreeMap<Id, Person>,
     pub source: Option<Id>,
@@ -58,6 +63,7 @@ impl Live {
     }
 }
 pub enum Command {
+    AllowWebDirect,
     Mic(bool),
     Deaf(bool),
     Share(u32, u32, usize, Option<bool>),
@@ -313,7 +319,11 @@ impl Job {
                 let _ = updates.send(Update::Note(message.into()));
             })
         });
-        let mut current = Live::default();
+        let mut current = Live {
+            web_direct: !self.client.secure(),
+            ..Live::default()
+        };
+        let mut browser: Option<Session> = None;
         let mut sound = self.sound.clone();
         let mut voice = self.voice.clone();
         let mut scan = Instant::now();
@@ -397,13 +407,32 @@ impl Job {
                         },
                     );
                 }
-                let mut ids = Vec::new();
+                let mut native = BTreeMap::new();
+                let mut web = BTreeMap::new();
                 for peer in v["peers"].as_array().into_iter().flatten() {
                     let Some(id) = peer["id"].as_i64().filter(|id| *id > 0 && *id != self.me)
                     else {
                         continue;
                     };
-                    ids.push(id);
+                    let is_web = peer["web"] == true;
+                    let generation = peer["generation"].as_str().unwrap_or_default().to_owned();
+                    if is_web {
+                        web.insert(id, generation.clone());
+                    } else {
+                        native.insert(id, generation.clone());
+                    }
+                    if current
+                        .people
+                        .get(&id)
+                        .is_some_and(|p| p.generation != generation || p.web != is_web)
+                    {
+                        current.people.remove(&id);
+                        speak.remove(&id);
+                        if let Some(a) = &mut audio {
+                            a.remove(id);
+                            a.remove(-id);
+                        }
+                    }
                     if !current.people.contains_key(&id)
                         && let Some(&level) = voice.peers.get(&id)
                         && let Some(a) = &mut audio
@@ -411,13 +440,14 @@ impl Job {
                         a.peer_volume(id, level);
                     }
                     current.people.entry(id).or_insert_with(|| Person {
+                        web: is_web,
+                        generation,
                         name: peer["name"].as_str().unwrap_or_default().into(),
                         ..Person::default()
                     });
                 }
-                ids.sort_unstable();
                 current.people.retain(|id, _| {
-                    let keep = *id == self.me || ids.binary_search(id).is_ok();
+                    let keep = *id == self.me || native.contains_key(id) || web.contains_key(id);
                     if !keep {
                         if let Some(a) = &mut audio {
                             a.remove(*id);
@@ -427,10 +457,30 @@ impl Job {
                     }
                     keep
                 });
-                rtc.update_peers(&ids);
+                rtc.update_roster(native);
+                if web.is_empty() {
+                    browser = None;
+                } else if current.web_direct && browser.is_none() {
+                    match Session::browser(self.me) {
+                        Ok(session) => browser = Some(session),
+                        Err(e) => {
+                            current.web_direct = false;
+                            self.note(e);
+                        }
+                    }
+                }
+                if let Some(session) = &mut browser {
+                    session.update_roster(web);
+                }
                 for msg in v["signals"].as_array().into_iter().flatten() {
                     if let Some(from) = msg["from"].as_i64() {
-                        rtc.signal(from, msg["data"].clone());
+                        if current.people.get(&from).is_some_and(|p| p.web) {
+                            if let Some(session) = &mut browser {
+                                session.signal(from, msg["data"].clone());
+                            }
+                        } else {
+                            rtc.signal(from, msg["data"].clone());
+                        }
                     }
                 }
             }
@@ -448,6 +498,7 @@ impl Job {
                     continue;
                 }
                 match command {
+                    Command::AllowWebDirect => current.web_direct = true,
                     Command::Mic(on) => {
                         if let Some(a) = &mut audio {
                             match a.mic(on) {
@@ -558,6 +609,9 @@ impl Job {
                 current.system = a.system_enabled();
                 while let Some(mut bytes) = a.poll() {
                     bytes.insert(0, 0);
+                    if let Some(session) = &mut browser {
+                        session.send(OPUS, bytes.clone());
+                    }
                     rtc.send(OPUS, bytes);
                 }
                 if a.speaking() {
@@ -568,8 +622,21 @@ impl Job {
                 }
             }
             let mut remote_frames = vec![];
-            for _ in 0..96 {
-                let Some(event) = rtc.poll() else { break };
+            for i in 0..96 {
+                let mut web_event = || browser.as_mut().and_then(Session::poll).map(|e| (true, e));
+                let mut native_event = || rtc.poll().map(|e| (false, e));
+                let next = if i % 2 == 0 {
+                    native_event().or_else(web_event)
+                } else {
+                    web_event().or_else(native_event)
+                };
+                let Some((web, event)) = next else { break };
+                let id = match &event {
+                    Event::Signal(id, _) | Event::Connected(id, _) | Event::Media(id, _, _) => id,
+                };
+                if current.people.get(id).is_none_or(|p| p.web != web) {
+                    continue;
+                }
                 match event {
                     Event::Signal(to, data) => {
                         signals.send((to, data)).map_err(|_| "信令服务已断开")?;
@@ -615,6 +682,9 @@ impl Job {
                             STATE if bytes.len() <= 512 => {
                                 if let Ok(v) = serde_json::from_slice::<V>(&bytes) {
                                     p.mic = v["mic"] == true;
+                                    if p.web {
+                                        continue;
+                                    }
                                     if p.sharing
                                         && v["share"] != true
                                         && let Some(a) = &mut audio
@@ -698,6 +768,9 @@ impl Job {
                 };
                 let status=json!({"mic":me.mic,"share":me.sharing,"height":me.height,"codec":me.codec,"h264":h264}).to_string().into_bytes();
                 if status != previous || last_state.elapsed().as_millis() > 800 {
+                    if let Some(session) = &mut browser {
+                        session.send(STATE, json!({"mic":me.mic}).to_string().into_bytes());
+                    }
                     rtc.send(STATE, status.clone());
                     previous = status;
                     last_state = Instant::now();
@@ -817,7 +890,7 @@ mod tests {
         call_screen(false, false)
     }
     #[test]
-    fn tls_only_relay_transports_webrtc_screen_without_udp() {
+    fn tls_relays_native_screen_and_waits_for_web_direct_consent() {
         call_screen(true, false)
     }
     #[test]
@@ -1037,6 +1110,50 @@ mod tests {
             thread::sleep(Duration::from_millis(40));
         }
         assert!(!interrupt || (recovering && restored));
+        if !interrupt {
+            // A third, browser-only member joins while both desktop clients are live.
+            let (web, id) = register("Browser");
+            web.rpc(json!({"op":"join_server","invite":community["invite"]}))
+                .unwrap();
+            let request = |op| {
+                web.rpc(json!({"op":op,"channel":channel,"session":"w".repeat(32),
+                "mixed_voice":true,"voice_rules":true}))
+                    .unwrap()
+            };
+            assert_eq!(request("web_join")["peers"].as_array().unwrap().len(), 2);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Update::Live(state) = call
+                    .events
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap()
+                    && state.people.get(&id).is_some_and(|p| p.web)
+                {
+                    assert!(state.people[&b].connected);
+                    assert_eq!(state.web_direct, !secure);
+                    break;
+                }
+            }
+            if secure {
+                thread::sleep(Duration::from_millis(550));
+                assert_eq!(request("web_poll")["signals"], json!([]));
+                call.send(Command::AllowWebDirect);
+            }
+            loop {
+                let reply = request("web_poll");
+                if let Some(msg) = reply["signals"].as_array().unwrap().first() {
+                    assert_eq!(msg["from"], a);
+                    let offer = &msg["data"]["description"];
+                    assert_eq!(offer["type"], "offer");
+                    let sdp = offer["sdp"].as_str().unwrap();
+                    assert!(sdp.contains("m=audio") && !sdp.contains("m=video"));
+                    break;
+                }
+                assert!(Instant::now() < deadline, "no browser offer");
+                thread::sleep(Duration::from_millis(60));
+            }
+            request("web_leave");
+        }
         leave.store(true, Ordering::Release);
         drop(signals);
         sender.join().unwrap();

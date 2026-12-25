@@ -1,13 +1,13 @@
 //! 4dm's browser-free WebRTC mesh transport.
 //!
-//! One independent ICE/DTLS/SCTP association per pair, three negotiated-in-band
-//! data channels per association. Opus and call state never sit in the video
-//! frame queue. Sessions use local UDP sockets or a caller-provided datagram
+//! Native pairs use three data channels. Browser pairs use an Opus audio
+//! track and one data channel for microphone state. Opus and call state
+//! never sit in the video frame queue. Sessions use local UDP sockets or a caller-provided datagram
 //! tunnel. Tunnel sessions never open UDP sockets or advertise real addresses.
 use mio::{Events, Interest, Poll, Token, Waker, net::UdpSocket};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
@@ -21,6 +21,8 @@ use str0m::{
     Candidate, Event as RtcEvent, IceConnectionState, Input, Output, Rtc,
     change::{SdpAnswer, SdpOffer, SdpPendingOffer},
     channel::{ChannelConfig, ChannelId, Reliability},
+    format::Codec,
+    media::{Direction, Frequency, MediaKind, MediaTime, Mid},
     net::{Protocol, Receive},
 };
 
@@ -38,8 +40,9 @@ pub enum Event {
     Media(i64, u8, Vec<u8>),
     Connected(i64, bool),
 }
+type Roster = BTreeMap<i64, String>;
 enum Control {
-    Roster(BTreeSet<i64>),
+    Roster(Roster),
     Signal(i64, Value),
 }
 // Membership is a snapshot. Signaling queues scale by active peer rather than
@@ -47,7 +50,7 @@ enum Control {
 #[derive(Default)]
 struct Requests {
     closed: bool,
-    roster: Option<BTreeSet<i64>>,
+    roster: Option<Roster>,
     signals: BTreeMap<i64, VecDeque<Value>>,
 }
 
@@ -97,7 +100,7 @@ impl Outputs {
 /// Network work runs on a dedicated thread. Drop stops that thread.
 pub struct Session {
     me: i64,
-    roster: BTreeSet<i64>,
+    roster: Roster,
     control: Arc<Mutex<Requests>>,
     notifications: Arc<Mutex<Notifications>>,
     media: SyncSender<Media>,
@@ -108,7 +111,12 @@ pub struct Session {
 }
 impl Session {
     pub fn start(me: i64) -> Result<Self, String> {
-        Self::create(me, None).map_err(|e| format!("WebRTC UDP 初始化失败：{e}"))
+        Self::create(me, None, false).map_err(|e| format!("WebRTC UDP 初始化失败：{e}"))
+    }
+    /// Browser links always use UDP. Create separately from a relayed
+    /// native session only after the user allows direct connections.
+    pub fn browser(me: i64) -> Result<Self, String> {
+        Self::create(me, None, true).map_err(|e| format!("网页语音 UDP 初始化失败：{e}"))
     }
     pub fn relayed(me: i64) -> Result<(Self, Relay), String> {
         let (tx, outgoing) = mpsc::sync_channel(256);
@@ -118,7 +126,7 @@ impl Session {
             tx,
             rx,
         };
-        let session = Self::create(me, Some(io)).map_err(|e| e.to_string())?;
+        let session = Self::create(me, Some(io), false).map_err(|e| e.to_string())?;
         let wake = session.wake.clone();
         Ok((
             session,
@@ -129,7 +137,7 @@ impl Session {
             },
         ))
     }
-    fn create(me: i64, relay: Option<RelaySockets>) -> io::Result<Self> {
+    fn create(me: i64, relay: Option<RelaySockets>, browser: bool) -> io::Result<Self> {
         let poll = Poll::new()?;
         let wake = Arc::new(Waker::new(poll.registry(), Token(0))?);
         let sockets = if let Some(io) = relay {
@@ -145,6 +153,7 @@ impl Session {
         let (vt, frames) = mpsc::sync_channel(6);
         let worker = Worker {
             me,
+            browser,
             ctrl: control.clone(),
             audio,
             screen,
@@ -174,23 +183,25 @@ impl Session {
         })
     }
     pub fn update_peers(&mut self, peers: &[i64]) {
-        let ids = peers
-            .iter()
-            .copied()
-            .filter(|n| *n > 0 && *n != self.me)
-            .collect::<BTreeSet<_>>();
+        self.update_roster(peers.iter().map(|&id| (id, String::new())).collect());
+    }
+    /// A leave and rejoin can happen between two membership snapshots.
+    pub fn update_roster(&mut self, mut ids: BTreeMap<i64, String>) {
+        ids.retain(|&id, _| id > 0 && id != self.me);
         if self.roster == ids {
             return;
         }
         let mut pending = self.control.lock().unwrap();
-        pending.signals.retain(|n, _| ids.contains(n));
+        pending
+            .signals
+            .retain(|n, _| ids.get(n) == self.roster.get(n));
         pending.roster = Some(ids.clone());
         drop(pending);
         self.roster = ids;
         let _ = self.wake.wake();
     }
     pub fn signal(&mut self, from: i64, data: Value) {
-        if !self.roster.contains(&from) || !data.is_object() || data.to_string().len() > 65536 {
+        if !self.roster.contains_key(&from) || !data.is_object() || data.to_string().len() > 65536 {
             return;
         }
         let mut pending = self.control.lock().unwrap();
@@ -226,12 +237,12 @@ impl Session {
             return Some(Event::Connected(n, up));
         }
         while let Some((n, data)) = notifications.signals.pop_first() {
-            if self.roster.contains(&n) {
+            if self.roster.contains_key(&n) {
                 return Some(Event::Signal(n, data));
             }
         }
         while let Some((n, data)) = notifications.state.pop_first() {
-            if self.roster.contains(&n) {
+            if self.roster.contains_key(&n) {
                 return Some(Event::Media(n, STATE, data));
             }
         }
@@ -319,6 +330,7 @@ impl Sockets {
 }
 
 struct Worker {
+    browser: bool,
     me: i64,
     ctrl: Arc<Mutex<Requests>>,
     audio: Receiver<Media>,
@@ -330,10 +342,18 @@ struct Worker {
     epoch: u64,
 }
 struct Peer {
+    generation: String,
     link: Option<Link>,
     retry: Instant,
 }
+struct BrowserAudio {
+    mid: Mid,
+    started: Instant,
+    samples: u64,
+}
+
 struct Link {
+    audio: Option<BrowserAudio>,
     rtc: Rtc,
     pending: Option<SdpPendingOffer>,
     seq: u64,
@@ -348,6 +368,7 @@ impl Link {
     fn new(rtc: Rtc, seq: u64) -> Self {
         Self {
             rtc,
+            audio: None,
             pending: None,
             seq,
             slots: [None; 3],
@@ -357,6 +378,19 @@ impl Link {
             incoming: vec![],
             next: Instant::now(),
         }
+    }
+    fn browser_offer(&mut self) -> Option<Value> {
+        let mut api = self.rtc.sdp_api();
+        let mid = api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+        api.add_channel(LABELS[2].into());
+        let (offer, pending) = api.apply()?;
+        self.pending = Some(pending);
+        self.audio = Some(BrowserAudio {
+            mid,
+            started: Instant::now(),
+            samples: 0,
+        });
+        Some(json!({"description":offer,"seq":self.seq}))
     }
     fn offer(&mut self) -> Option<Value> {
         let mut api = self.rtc.sdp_api();
@@ -374,6 +408,35 @@ impl Link {
     fn send(&mut self, kind: u8, data: &Arc<Vec<u8>>) {
         if !self.up {
             return;
+        }
+        if let Some(audio) = &mut self.audio {
+            // A native mic packet is a tag byte plus one 20 ms Opus frame.
+            // Never send system audio or screen data to audio-only peers.
+            if kind == AUDIO
+                && data.first() == Some(&0)
+                && data.len() > 1
+                && let Some(writer) = self.rtc.writer(audio.mid)
+            {
+                let pt = writer
+                    .payload_params()
+                    .find(|p| p.spec().codec == Codec::Opus)
+                    .map(|p| p.pt());
+                if let Some(pt) = pt {
+                    let now = Instant::now();
+                    let elapsed = (now.duration_since(audio.started).as_millis() as u64) * 48;
+                    // Keep capture cadence through scheduling jitter, then
+                    // advance the RTP clock over a mute or long capture gap.
+                    if elapsed > audio.samples + 4800 {
+                        audio.samples = elapsed;
+                    }
+                    let time = MediaTime::new(audio.samples, Frequency::FORTY_EIGHT_KHZ);
+                    audio.samples += 960;
+                    let _ = writer.write(pt, now, time, &data[1..]);
+                }
+            }
+            if kind != STATE {
+                return;
+            }
         }
         if kind == SCREEN {
             if self.queued.len() < 8 {
@@ -459,12 +522,28 @@ impl Link {
                     }
                 }
                 Ok(Output::Event(e)) => match e {
+                    RtcEvent::MediaData(d) => {
+                        if self.audio.as_ref().is_some_and(|a| a.mid == d.mid)
+                            && d.params.spec().codec == Codec::Opus
+                            && (1..4096).contains(&d.data.len())
+                        {
+                            let mut packet = Vec::with_capacity(d.data.len() + 1);
+                            packet.push(0);
+                            packet.extend_from_slice(&d.data);
+                            out.emit(Event::Media(peer, AUDIO, packet));
+                        }
+                    }
                     RtcEvent::ChannelOpen(cid, label) => {
                         let Some(idx) = LABELS.iter().position(|name| label == *name) else {
                             return false;
                         };
+                        if self.audio.is_some() && idx != 2 {
+                            return false;
+                        }
                         self.slots[idx] = Some(cid);
-                        if !self.up && self.slots.iter().all(Option::is_some) {
+                        if !self.up
+                            && (self.audio.is_some() || self.slots.iter().all(Option::is_some))
+                        {
                             self.up = true;
                             out.emit(Event::Connected(peer, true));
                         }
@@ -500,18 +579,19 @@ impl Worker {
         match cmd {
             Control::Roster(ids) => {
                 self.peers.retain(|n, p| {
-                    if ids.contains(n) {
+                    if ids.get(n) == Some(&p.generation) {
                         true
                     } else {
                         p.disconnect(*n, &self.out);
                         false
                     }
                 });
-                for n in ids {
+                for (n, generation) in ids {
                     self.peers.entry(n).or_insert_with(|| Peer {
+                        generation,
                         link: None,
                         retry: Instant::now()
-                            + if n > self.me {
+                            + if self.browser || n > self.me {
                                 Duration::ZERO
                             } else {
                                 Duration::from_secs(5)
@@ -523,16 +603,21 @@ impl Worker {
                 let Some(peer) = self.peers.get_mut(&n) else {
                     return;
                 };
-                if n > self.me && data["restart"] == true {
+                if !self.browser && n > self.me && data["restart"] == true {
                     peer.disconnect(n, &self.out);
                     return;
                 }
                 let Some(seq) = data["seq"].as_u64() else {
                     return;
                 };
-                // The smaller user ID always offers. Accept answers only for
-                // that offer generation, including after an ICE failure.
-                if n < self.me {
+                // The desktop offers to browsers regardless of user ID.
+                // Native pairs keep the smaller-ID offerer convention.
+                let answer_key = if self.browser {
+                    "description"
+                } else {
+                    "answer"
+                };
+                if !self.browser && n < self.me {
                     let Ok(offer) = serde_json::from_value::<SdpOffer>(data["offer"].clone())
                     else {
                         return;
@@ -548,7 +633,8 @@ impl Worker {
                         .emit(Event::Signal(n, json!({"answer":answer,"seq":seq})));
                 } else if let Some(link) = peer.link.as_mut()
                     && link.seq == seq
-                    && let Ok(answer) = serde_json::from_value::<SdpAnswer>(data["answer"].clone())
+                    && let Ok(answer) =
+                        serde_json::from_value::<SdpAnswer>(data[answer_key].clone())
                     && let Some(pending) = link.pending.take()
                     && link.rtc.sdp_api().accept_answer(pending, answer).is_err()
                 {
@@ -577,10 +663,18 @@ impl Worker {
             for (&n, peer) in &mut self.peers {
                 if !peer.link.as_ref().is_some_and(|l| l.up) && peer.retry <= Instant::now() {
                     peer.disconnect(n, &self.out);
-                    if self.me < n {
+                    if self.browser || self.me < n {
                         self.epoch += 1;
                         let mut link = Link::new(self.sockets.rtc(), self.epoch);
-                        if let Some(offer) = link.offer() {
+                        let offer = if self.browser {
+                            link.browser_offer()
+                        } else {
+                            link.offer()
+                        };
+                        if let Some(mut offer) = offer {
+                            if self.browser {
+                                offer["generation"] = json!(peer.generation);
+                            }
                             self.out.emit(Event::Signal(n, offer));
                             peer.link = Some(link);
                         }

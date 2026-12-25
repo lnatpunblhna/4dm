@@ -2,8 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 case "${1:-$(uname -m)}" in
-  arm64|aarch64) arch=arm64; target=aarch64-apple-darwin ;;
-  x64|x86_64) arch=x64; target=x86_64-apple-darwin ;;
+  arm64|aarch64) arch=arm64; cpu=arm64; target=aarch64-apple-darwin ;;
+  x64|x86_64) arch=x64; cpu=x86_64; target=x86_64-apple-darwin ;;
   *) echo 'Usage: bash build-macos.sh [arm64|x64]' >&2; exit 2 ;;
 esac
 export MACOSX_DEPLOYMENT_TARGET=14.0
@@ -42,4 +42,25 @@ ln -s /Applications "$work/volume/Applications"
 dmg="4dm-macOS-$arch.dmg"
 hdiutil create -ov -format UDZO -volname 4dm -srcfolder "$work/volume" "$out/$dmg"
 hdiutil verify "$out/$dmg"
+# Validate the actual download, including the executable and privacy keys.
+(
+  mount="$work/mounted"
+  mkdir "$mount"
+  hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$out/$dmg"
+  trap 'hdiutil detach "$mount"' EXIT
+  bundle="$mount/4dm.app"
+  plist="$bundle/Contents/Info.plist"
+  binary="$bundle/Contents/MacOS/4dm"
+  test -x "$binary"
+  test "$(readlink "$mount/Applications")" = /Applications
+  test "$(lipo -archs "$binary")" = "$cpu"
+  for field in CFBundleVersion CFBundleShortVersionString; do
+    test "$(plutil -extract "$field" raw "$plist")" = "$version"
+  done
+  for field in NSMicrophoneUsageDescription NSLocalNetworkUsageDescription NSScreenCaptureUsageDescription; do
+    test -n "$(plutil -extract "$field" raw "$plist")"
+  done
+  codesign --verify --strict --verbose=2 "$bundle"
+  echo "Verified 4dm $version ($(lipo -archs "$binary")) inside $dmg"
+)
 (cd "$out" && shasum -a 256 "$dmg" > "$dmg.sha256")

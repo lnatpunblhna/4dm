@@ -613,7 +613,7 @@ function drawNav() {
           room?.kind && room.id === c.id,
         );
         badge(b, c.unread);
-        if (c.web_participants?.length) b.append(el("small", "", c.web_participants.length + " 人"));
+        if (c.participants?.length) b.append(el("small", "", c.participants.length + " 人"));
         nodes.push(b);
       }
     }
@@ -713,7 +713,7 @@ function updateComposer() {
   const join = room.kind && $("voice").firstElementChild;
   if (join) {
     join.disabled = !can(8);
-    join.title = can(8) ? "加入网页通话" : "当前身份组不能加入通话";
+    join.title = can(8) ? "加入语音通话" : "当前身份组不能加入通话";
   }
 }
 draft.oninput = remember;
@@ -832,7 +832,7 @@ function select(next, mode) {
   $("jump").hidden = true;
   $("voice").replaceChildren();
   if (room?.kind === "voice")
-    $("voice").append(btn("加入网页通话", "voice", () => call.join(room), "link", "加入网页通话"));
+    $("voice").append(btn("加入语音通话", "voice", () => call.join(room), "link", "加入语音通话"));
   if (room && !room.kind)
     $("voice").append(
       btn("呼叫好友", "voice", () => call.join(room), "link", "呼叫好友"),
@@ -1212,7 +1212,7 @@ function historyItems(items) {
         "p",
         "",
         voice
-          ? "网页版独立通话 · 加入后默认关闭麦克风和摄像头"
+          ? "可与桌面端语音通话 · 默认关闭麦克风和摄像头"
           : room.kind
             ? "这里是频道的起点。"
             : "你们的私信从这里开始。",

@@ -1031,15 +1031,18 @@ impl Audio {
             };
             entry.insert(dec);
         }
-        let mut pcm = [0.; SAMPLES];
+        // Browser senders can change Opus packet duration during a call.
+        // At 48 kHz the maximum 120 ms packet contains 5760 mono samples.
+        let mut pcm = [0.; 5760];
         let decoder = self.decoders.get_mut(&peer).unwrap();
-        if !matches!(decoder.decode(opus, SAMPLES, &mut pcm), Ok(SAMPLES)) {
+        let Ok(len) = decoder.decode(opus, pcm.len(), &mut pcm) else {
             return false;
-        }
+        };
+        let samples = &pcm[..len];
         if !self.deaf && self.speaker.is_some() {
-            self.played.lock().unwrap().enqueue(peer, &pcm);
+            self.played.lock().unwrap().enqueue(peer, samples);
         }
-        active(&pcm)
+        active(samples)
     }
 
     pub fn remove(&mut self, peer: i64) {
@@ -1225,6 +1228,18 @@ mod tests {
             audio.remove(-i);
         }
         assert!(audio.decoders.is_empty());
+    }
+    #[test]
+    fn receive_accepts_variable_opus_packet_durations() {
+        let mut audio = Audio::detached(None, None);
+        let mut encoder =
+            OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip).unwrap();
+        let mut packet = [0; MAX_PACKET];
+        for blocks in [2, 1, 4, 6, 2] {
+            let pcm: Vec<_> = (0..blocks).flat_map(|i| tone(i * BLOCK, 400.)).collect();
+            let len = encoder.encode(&pcm, pcm.len(), &mut packet).unwrap();
+            assert!(audio.receive(1, &packet[..len]), "{blocks}0 ms");
+        }
     }
     #[test]
     fn raw_opus_48k_roundtrip_preserves_tone_frequency_and_duration() {
