@@ -41,6 +41,25 @@ export function community({
       ),
     );
   }
+  function voicePermissions(disabled = 0) {
+    const checks = ["变音工坊", "屏幕共享", "共享系统声音"].map((title, i) => {
+      const input = el("input");
+      input.type = "checkbox";
+      input.checked = !(disabled & (1 << i));
+      return el("label", "", input, title);
+    });
+    const [, screen, system] = checks.map((label) => label.firstChild);
+    screen.onchange = () => {
+      system.disabled = !screen.checked;
+      system.indeterminate = !screen.checked;
+    };
+    screen.onchange();
+    return {
+      node: el("div", "", el("p", "", "通话权限 · 勾选允许全频道使用的功能，保存后对当前通话生效。"),
+        el("div", "permissions", ...checks)),
+      value: () => checks.reduce((mask, label, i) => label.firstChild.checked ? mask : mask | (1 << i), 0),
+    };
+  }
   function editForm(op, s, channel) {
     const title = {
       create_server: "创建社区",
@@ -81,6 +100,9 @@ export function community({
         ),
       );
     }
+    const original = channel?.voice_restrictions;
+    const rules = channel?.kind === "voice" && voicePermissions(original);
+    if (rules) form.append(rules.node);
     form.append(submit);
     form.onsubmit = action(async (e) => {
       e.preventDefault();
@@ -89,6 +111,7 @@ export function community({
         const params = {};
         if (s) params.server = s.id;
         if (channel) params.channel = channel.id;
+        if (rules && rules.value() !== original) params.voice_restrictions = rules.value();
         if (!rotating) params.name = name.value.trim();
         if (code.value.trim()) params.invite = code.value.trim();
         if (creating) {
@@ -341,5 +364,5 @@ export function community({
         : []),
     );
   }
-  return { manage, editForm, member, unfriend, avatar };
+  return { manage, editForm, member, unfriend, avatar, voicePermissions };
 }

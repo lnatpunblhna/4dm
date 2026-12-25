@@ -501,6 +501,77 @@ fn community_roles_attachments_and_private_messages() {
 }
 
 #[test]
+fn voice_rules_are_channel_scoped_persistent_and_apply_to_live_calls() {
+    use fourdm_server::social::voice_rules::{EFFECTS, SCREEN, SYSTEM};
+    let db = Database::new();
+    let s = Running::start(&db.0);
+    let owner = s.register("频道所有者");
+    let member = s.register("普通听众");
+    let community = s.ok(&owner, json!({"op":"create_server","name":"活动组"}));
+    let server = &community["id"];
+    s.ok(
+        &member,
+        json!({"op":"join_server","invite":community["invite"]}),
+    );
+    let list = json!({"op":"channels","server":server});
+    let channels = s.ok(&member, list.clone());
+    let text = &channels["items"][0]["id"];
+    let default_voice = &channels["items"][1]["id"];
+    assert_eq!(channels["items"][1]["voice_restrictions"], 0);
+    let create = json!({"op":"create_channel","kind":"voice","name":"原声区",
+                        "server":server,"voice_restrictions":EFFECTS});
+    s.deny(&member, create.clone());
+    let channel = s.ok(&owner, create)["id"].clone();
+    let edit = |ch: &Value, disabled: i64| {
+        json!({"op":"edit_channel","name":"新频道名",
+        "server":server,"channel":ch,"voice_restrictions":disabled})
+    };
+    s.deny(&owner, edit(text, EFFECTS));
+    s.deny(&owner, edit(&channel, 8));
+    s.deny(&owner, edit(&channel, -1));
+    s.deny(&member, edit(&channel, 0));
+    assert_eq!(s.ok(&owner, list.clone())["items"][2]["name"], "原声区");
+    s.ok(
+        &owner,
+        json!({"op":"edit_channel","server":server,"channel":channel,"name":"原声"}),
+    );
+    drop(s);
+    let s = Running::start(&db.0);
+    let channels = s.ok(&member, list);
+    assert_eq!(channels["items"][2]["voice_restrictions"], EFFECTS);
+    assert_eq!(channels["items"][0]["name"], "综合讨论");
+    let seat =
+        |op: &str| json!({"op":op,"channel":channel,"session":"a".repeat(32),"voice_rules":true});
+    let legacy = json!({"op":"rtc_join","channel":channel,"session":"b".repeat(32)});
+    s.deny(&member, legacy.clone());
+    let mut other = legacy;
+    other["channel"] = default_voice.clone();
+    assert_eq!(s.ok(&member, other)["voice_restrictions"], 0);
+    assert_eq!(
+        s.ok(&member, seat("rtc_join"))["voice_restrictions"],
+        EFFECTS
+    );
+    s.ok(&member, seat("web_join"));
+    s.ok(&owner, seat("web_join"));
+    s.ok(&owner, edit(&channel, SCREEN | SYSTEM));
+    for op in ["rtc_poll", "web_poll"] {
+        let mut request = seat(op);
+        request["voice_restrictions"] = json!(0);
+        assert_eq!(
+            s.ok(&member, request)["voice_restrictions"],
+            SCREEN | SYSTEM
+        );
+    }
+    let mut signal = seat("web_signal");
+    signal["to"] = owner["id"].clone();
+    signal["data"] = json!({"source":"screen"});
+    s.deny(&member, signal.clone());
+    s.ok(&owner, edit(&channel, 0));
+    s.ok(&member, signal);
+    assert_eq!(s.ok(&member, seat("rtc_poll"))["voice_restrictions"], 0);
+}
+
+#[test]
 fn voice_signals_lifecycle_and_revocation() {
     let server = Running::start(Path::new(":memory:"));
     let owner = server.register("房主");

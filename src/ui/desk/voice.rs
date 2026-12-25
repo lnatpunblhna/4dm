@@ -1,4 +1,7 @@
 use super::*;
+use crate::keys::Action;
+use gpui_kit::component::slider::Slider;
+
 const PRESETS: [(&str, u32, u32); 5] = [
     ("720p · 30", 720, 30),
     ("1080p · 60", 1080, 60),
@@ -8,6 +11,60 @@ const PRESETS: [(&str, u32, u32); 5] = [
 ];
 
 impl Desk {
+    pub(super) fn voice_rules_editor(&self, disabled: i64, cx: &mut Context<Self>) -> Div {
+        let mut editor = col()
+            .gap(px(7.))
+            .child(
+                row()
+                    .gap(px(7.))
+                    .child(icon("shield", 16., ACCENT))
+                    .child(bold("通话权限", 15., WHITE)),
+            )
+            .child(text(
+                "设置本频道所有人可用的功能。保存后对当前通话生效。",
+                13.,
+                SOFT,
+            ));
+        for (bit, label, glyph) in [
+            (voice_rules::EFFECTS, "变音工坊", "wand-sparkles"),
+            (voice_rules::SCREEN, "屏幕共享", "screen-share"),
+            (voice_rules::SYSTEM, "共享系统声音", "volume-2"),
+        ] {
+            let dependent = bit == voice_rules::SYSTEM && disabled & voice_rules::SCREEN != 0;
+            let allowed = !dependent && disabled & bit == 0;
+            let color = if allowed { MINT } else { SOFT };
+            editor = editor.child(
+                button(("voice-permission", bit as usize))
+                    .h(px(40.))
+                    .px(px(13.))
+                    .bg(rgb(if allowed { 0x203832 } else { BUTTON }))
+                    .child(icon(glyph, 16., color))
+                    .child(text(label, 14., LIGHT))
+                    .child(fill())
+                    .child(text(
+                        if dependent {
+                            "需先允许屏幕共享"
+                        } else if allowed {
+                            "允许"
+                        } else {
+                            "禁用"
+                        },
+                        13.,
+                        color,
+                    ))
+                    .child(icon(if allowed { "check" } else { "minus" }, 15., color))
+                    .when(dependent, |r| r.cursor_default().opacity(0.65))
+                    .when(!dependent && !self.busy, |r| {
+                        r.on_click(cx.listener(move |s, _, _, cx| {
+                            s.voice_rules_draft = Some(disabled ^ bit);
+                            cx.notify();
+                        }))
+                    }),
+            );
+        }
+        editor
+    }
+
     pub(super) fn in_call(&self) -> bool {
         self.call
             .as_ref()
@@ -153,7 +210,11 @@ impl Desk {
                     })),
             );
         }
-        let sys = self.system_audio;
+        let system_allowed = self
+            .call
+            .as_ref()
+            .is_some_and(|c| c.live.allows(voice_rules::SYSTEM));
+        let sys = self.system_audio && system_allowed;
         col()
             .gap(px(15.))
             .when(cfg!(windows), |r| {
@@ -172,7 +233,10 @@ impl Desk {
                 13.,
                 SOFT,
             ))
-            .when(!changing && cfg!(windows), |r| {
+            .when(!changing && cfg!(windows) && !system_allowed, |r| {
+                r.child(text("此频道已禁用共享系统声音", 13., SOFT))
+            })
+            .when(!changing && cfg!(windows) && system_allowed, |r| {
                 r.child(
                     button("sysaudio")
                         .h(px(38.))
@@ -405,10 +469,108 @@ impl Desk {
                     })),
             )
     }
-    pub(super) fn voice_view(&self, c: &Call, width: f32, cx: &mut Context<Self>) -> Div {
+    fn volume_button(&self, c: &Call, input: bool, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let (i, id, action, label, glyph, hint, off) = if input {
+            let mic = c.live.mic;
+            (
+                0,
+                "mic",
+                Action::Mic,
+                "麦克风增益",
+                if mic { "mic" } else { "mic-off" },
+                if mic { "静音" } else { "开启麦克风" },
+                !mic,
+            )
+        } else {
+            let deaf = c.live.deaf;
+            (
+                1,
+                "listen",
+                Action::Deaf,
+                "播放总音量",
+                if deaf { "headphone-off" } else { "headphones" },
+                if deaf {
+                    "恢复声音"
+                } else {
+                    "关闭接收声音"
+                },
+                deaf,
+            )
+        };
+        let open = w.use_keyed_state(("call-volume", i), cx, |_, _| false);
+        let visible = *open.read(cx);
+        let hover = open.clone();
+        // Keep the button and popup in one hitbox. GPUI suspends hover during a drag.
+        let control = col()
+            .id(("volume-control", i))
+            .absolute()
+            .bottom_0()
+            .w_full()
+            .items_center()
+            .gap(px(6.))
+            .occlude()
+            .on_hover(move |over, _, cx| {
+                if !cx.has_active_drag() {
+                    hover.write(cx, *over);
+                }
+            })
+            .when(visible, |r| {
+                let slider = &self.audio.sliders[i];
+                let value = slider.read(cx).value().start().round() as u16;
+                let color = motion::LEVEL_COLORS[i];
+                let key = self.keys.bindings.label(action);
+                r.on_mouse_up_out(MouseButton::Left, move |_, _, cx| open.write(cx, false))
+                    .child(
+                        text(format!("{hint}  {key}"), 12., LIGHT)
+                            .whitespace_nowrap()
+                            .rounded(px(7.))
+                            .px(px(9.))
+                            .py(px(4.))
+                            .bg(rgb(BUTTON)),
+                    )
+                    .child(
+                        col()
+                            .w_full()
+                            .items_center()
+                            .rounded(px(13.))
+                            .bg(rgb(BUTTON))
+                            .shadow_md()
+                            .pt(px(7.))
+                            .pb(px(17.))
+                            .gap(px(14.))
+                            .child(bold(
+                                format!("{value}%"),
+                                12.,
+                                if value == 0 { RED } else { color },
+                            ))
+                            .child(
+                                Slider::new(slider)
+                                    .vertical()
+                                    .flex_none()
+                                    .bg(rgb(color))
+                                    .text_color(rgb(WHITE))
+                                    .accessibility_label(label),
+                            ),
+                    )
+            })
+            .child(
+                button(id)
+                    .size(px(45.))
+                    .rounded(px(13.))
+                    .bg(rgb(if input && off { 0x462a32 } else { BUTTON }))
+                    .child(icon(glyph, 21., if off { RED } else { WHITE }))
+                    .on_click(cx.listener(move |s, _, _, _| s.call_key(action, true))),
+            );
+        div()
+            .relative()
+            .size(px(45.))
+            .flex_shrink_0()
+            .child(control)
+    }
+
+    pub(super) fn voice_view(&self, c: &Call, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let width = f32::from(w.viewport_size().width);
         let live = &c.live;
-        let mic = live.mic;
-        let deaf = live.deaf;
         let share = live.sharing;
         let n = live.people.len();
         let elapsed = c.started.elapsed().as_secs();
@@ -443,6 +605,21 @@ impl Desk {
                                 .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Invite, w, cx))),
                         )
                     })
+                    .when(
+                        c.server != 0
+                            && self.voice_rules_supported
+                            && self.data.can(perm::CHANNELS),
+                        |r| {
+                            let channel = c.channel;
+                            r.child(
+                                tool("call-permissions", "shield", "管理频道通话权限").on_click(
+                                    cx.listener(move |s, _, w, cx| {
+                                        s.open(Dialog::EditChannel(channel), w, cx)
+                                    }),
+                                ),
+                            )
+                        },
+                    )
                     .child(
                         tool("show-chat", "message-circle", "展开或收起文字聊天")
                             .relative()
@@ -503,80 +680,49 @@ impl Desk {
             .flex_shrink_0()
             .gap(px(10.));
         if live.ready {
-            let mic_key = self.keys.bindings.label(crate::keys::Action::Mic);
-            let deaf_key = self.keys.bindings.label(crate::keys::Action::Deaf);
             actions = actions
-                .child(
-                    button("mic")
-                        .size(px(45.))
-                        .rounded(px(13.))
-                        .bg(rgb(if mic { BUTTON } else { 0x462a32 }))
-                        .child(icon(
-                            if mic { "mic" } else { "mic-off" },
-                            21.,
-                            if mic { WHITE } else { RED },
-                        ))
-                        .tooltip(move |w, c| {
-                            let action = if mic { "静音" } else { "开启麦克风" };
-                            component::tooltip::Tooltip::new(format!("{action}  {mic_key}"))
-                                .build(w, c)
-                        })
-                        .on_click(cx.listener(move |s, _, _, _| {
-                            s.call_key(crate::keys::Action::Mic, true)
-                        })),
-                )
-                .child(
-                    button("listen")
-                        .size(px(45.))
-                        .rounded(px(13.))
-                        .bg(rgb(BUTTON))
-                        .child(icon(
-                            if deaf { "headphone-off" } else { "headphones" },
-                            21.,
-                            if deaf { RED } else { WHITE },
-                        ))
-                        .tooltip(move |w, c| {
-                            let action = if deaf {
-                                "恢复声音"
-                            } else {
-                                "关闭接收声音"
-                            };
-                            component::tooltip::Tooltip::new(format!("{action}  {deaf_key}"))
-                                .build(w, c)
-                        })
-                        .on_click(cx.listener(move |s, _, _, _| {
-                            s.call_key(crate::keys::Action::Deaf, true)
-                        })),
-                )
-                .child(
-                    solid(
-                        "share",
-                        if share {
-                            "停止共享"
-                        } else {
-                            "共享屏幕"
-                        },
-                        if share {
-                            "screen-share-off"
-                        } else {
-                            "screen-share"
-                        },
+                .child(self.volume_button(c, true, w, cx))
+                .child(self.volume_button(c, false, w, cx))
+                .when(!live.allows(voice_rules::SCREEN), |r| {
+                    r.child(
+                        tool("share-disabled", "screen-share-off", "此频道已禁用屏幕共享")
+                            .size(px(45.))
+                            .bg(rgb(BUTTON))
+                            .cursor_default()
+                            .opacity(0.6),
                     )
-                    .h(px(45.))
-                    .rounded(px(13.))
-                    .when(share, |r| r.bg(rgb(RED)))
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        if share {
-                            s.command(Command::Stop);
-                        } else if s.call.as_ref().is_some_and(|c| c.live.source.is_some()) {
-                            s.notify("已有成员正在共享屏幕");
-                            cx.notify();
-                        } else {
-                            s.system_audio = false;
-                            s.open(Dialog::Sharing, w, cx);
-                        }
-                    })),
-                )
+                })
+                .when(live.allows(voice_rules::SCREEN), |r| {
+                    r.child(
+                        solid(
+                            "share",
+                            if share {
+                                "停止共享"
+                            } else {
+                                "共享屏幕"
+                            },
+                            if share {
+                                "screen-share-off"
+                            } else {
+                                "screen-share"
+                            },
+                        )
+                        .h(px(45.))
+                        .rounded(px(13.))
+                        .when(share, |r| r.bg(rgb(RED)))
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if share {
+                                s.command(Command::Stop);
+                            } else if s.call.as_ref().is_some_and(|c| c.live.source.is_some()) {
+                                s.notify("已有成员正在共享屏幕");
+                                cx.notify();
+                            } else {
+                                s.system_audio = false;
+                                s.open(Dialog::Sharing, w, cx);
+                            }
+                        })),
+                    )
+                })
                 .when(share && cfg!(windows), |r| {
                     r.child(
                         tool("live-quality", "screen-share", "调整共享画质")

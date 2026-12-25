@@ -2,20 +2,38 @@
 const { chromium } = require("playwright-core");
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
-const url = "http://127.0.0.1:" + (process.env.WEB_TEST_PORT || 49767);
-const nativePort = Number(process.env.NATIVE_TEST_PORT || 49768);
+let url, nativePort;
 const server = spawn(
   process.argv[2] || "target/debug/4dm-server",
   [
-    "127.0.0.1:" + nativePort,
+    "127.0.0.1:" + (process.env.NATIVE_TEST_PORT || 0),
     "--web",
-    new URL(url).host,
+    "127.0.0.1:" + (process.env.WEB_TEST_PORT || 0),
     "--db",
     ":memory:",
     ...(process.env.WEB_TEST_ICE ? ["--web-ice", process.env.WEB_TEST_ICE] : []),
   ],
-  { stdio: "inherit", windowsHide: true },
+  { stdio: ["ignore", "pipe", "inherit"], windowsHide: true },
 );
+// Let the OS assign both ports and wait for the in-memory server to bind them.
+const ready = new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error("Test server did not report both ports")), 15000);
+  timer.unref();
+  server.once("error", reject);
+  server.once("exit", (code) => reject(new Error("Test server exited during startup: " + code)));
+  const lines = require("node:readline").createInterface({ input: server.stdout });
+  lines.on("line", (line) => {
+    console.log(line);
+    const native = line.match(/^4dm Server listening on 127\.0\.0\.1:(\d+)/);
+    const web = line.match(/^4dm Web HTTP on 127\.0\.0\.1:(\d+)/);
+    if (native) nativePort = Number(native[1]);
+    if (web) url = "http://127.0.0.1:" + web[1];
+    if (nativePort && url) {
+      clearTimeout(timer);
+      resolve();
+    }
+  });
+});
 async function native(command) {
   const socket = require("node:net").connect(nativePort, "127.0.0.1");
   const payload = Buffer.from(JSON.stringify(command)),
@@ -80,6 +98,7 @@ async function send(p, text) {
   await p.getByText(text, { exact: true }).first().waitFor();
 }
 async function run() {
+  await ready;
   browser = await chromium.launch({
     executablePath: process.env.CHROMIUM,
     channel: process.env.CHROMIUM ? undefined : "chrome",
@@ -396,6 +415,18 @@ async function run() {
     }
     await click(a, "开启共享屏幕");
     await button(a, "关闭共享屏幕").waitFor();
+    await a.click("#editChannel");
+    await a.getByLabel("变音工坊").uncheck();
+    await a.getByLabel("屏幕共享", { exact: true }).uncheck();
+    assert(await a.getByLabel("共享系统声音").isDisabled());
+    await click(a, "保存修改");
+    await a.waitForSelector('#controls button[title="此频道已禁用屏幕共享"]:disabled');
+    assert(await a.locator("#videos figure:first-child video").isHidden());
+    await a.click("#editChannel");
+    assert(!(await a.getByLabel("变音工坊").isChecked()));
+    await a.getByLabel("屏幕共享", { exact: true }).check();
+    await click(a, "保存修改");
+    await click(a, "开启共享屏幕");
     await click(a, "关闭共享屏幕");
     await click(a, "离开通话");
     await b.getByText("语音大厅 · 0/0 已连接").waitFor();

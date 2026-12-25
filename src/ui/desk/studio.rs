@@ -161,7 +161,21 @@ impl Desk {
         .detach();
         cx.notify();
     }
+    pub(super) fn studio_allowed(&self) -> bool {
+        self.call
+            .as_ref()
+            .is_none_or(|c| c.live.allows(voice_rules::EFFECTS))
+    }
+
     pub(super) fn studio_button(&self, tag: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
+        if !self.studio_allowed() {
+            return tool(tag, "wand-sparkles", "此频道已禁用变音，当前使用原声")
+                .size(px(45.))
+                .rounded(px(14.))
+                .bg(rgb(BUTTON))
+                .cursor_default()
+                .opacity(0.6);
+        }
         let active = self.audio.prefs.effect().active();
         button(tag)
             .size(px(45.))
@@ -185,6 +199,20 @@ impl Desk {
             .on_click(cx.listener(|s, _, w, cx| s.preferences(Section::Studio, w, cx)))
     }
     pub(super) fn studio_page(&self, small: bool, cx: &mut Context<Self>) -> Div {
+        if !self.studio_allowed() {
+            return col()
+                .gap(px(10.))
+                .p(px(24.))
+                .bg(rgb(PANEL))
+                .rounded(px(16.))
+                .child(icon("shield", 24., ACCENT))
+                .child(bold("当前语音频道已禁用变音", 17., WHITE))
+                .child(text(
+                    "通话中使用原声。你的音色、音高和混合比例已保留，离开该频道后即可继续使用。",
+                    14.,
+                    LIGHT,
+                ));
+        }
         let prefs = &self.audio.prefs;
         let selected = prefs.preset as usize;
         let (name, _, color, base, desc) = PRESETS[selected];

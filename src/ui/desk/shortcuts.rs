@@ -1,5 +1,60 @@
 use super::*;
-use crate::keys::{self, ACTIONS, Action};
+use crate::keys::{self, ACTIONS, Action, Binding, MAX_DELAY_MS};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+
+pub(super) fn delay_sliders(
+    bindings: &keys::Bindings,
+    cx: &mut Context<Desk>,
+) -> [Entity<SliderState>; 2] {
+    let values = [bindings.talk_press_ms, bindings.talk_release_ms];
+    std::array::from_fn(|i| {
+        let state = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(f32::from(MAX_DELAY_MS))
+                .step(20.)
+                .default_value(f32::from(values[i]))
+        });
+        cx.subscribe(&state, move |s, _, event: &SliderEvent, cx| {
+            if let SliderEvent::Release(value) = event {
+                let ms = (value.start().round() as u16).min(MAX_DELAY_MS);
+                if i == 0 {
+                    s.keys.bindings.talk_press_ms = ms;
+                } else {
+                    s.keys.bindings.talk_release_ms = ms;
+                }
+                s.persist_keys();
+            }
+            cx.notify();
+        })
+        .detach();
+        state
+    })
+}
+
+// Capture at the window level so settings and other occluding panels don't
+// hide the button used to record a shortcut or the release of a held button.
+pub(super) fn mouse_listener(cx: &Context<Desk>) -> impl IntoElement + use<> {
+    let down = cx.listener(|s, e: &MouseDownEvent, w, cx| s.mouse_shortcut(e.button, true, w, cx));
+    let up = cx.listener(|s, e: &MouseUpEvent, w, cx| s.mouse_shortcut(e.button, false, w, cx));
+    canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            window.on_mouse_event(move |e: &MouseDownEvent, phase, w, cx| {
+                if phase == DispatchPhase::Capture && matches!(e.button, MouseButton::Navigate(_)) {
+                    down(e, w, cx);
+                }
+            });
+            window.on_mouse_event(move |e: &MouseUpEvent, phase, w, cx| {
+                if phase == DispatchPhase::Capture && matches!(e.button, MouseButton::Navigate(_)) {
+                    up(e, w, cx);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
+}
 
 impl Desk {
     pub(super) fn ready(&self) -> bool {
@@ -64,9 +119,15 @@ impl Desk {
             self.notify("部分后台快捷键被占用，详情见「设置 → 快捷键」");
             cx.notify();
         }
-        for (action, down) in self.keys.global_events() {
+        if !self.ready() {
+            return;
+        }
+        for (action, down) in self.keys.poll_events() {
             self.call_key(action, down);
             cx.notify();
+        }
+        if self.keys.advance_talk(Instant::now()) && !self.audio.voice.mic {
+            self.apply_mic();
         }
     }
 
@@ -79,12 +140,51 @@ impl Desk {
         }
     }
 
-    fn save_keys(&mut self) {
-        self.reset_keys();
+    fn persist_keys(&mut self) {
         self.error.clear();
         if settings::save_keys(&self.keys.bindings).is_err() {
             self.error = "无法保存快捷键，本次修改仅在当前窗口生效。".into();
         }
+    }
+
+    fn save_keys(&mut self) {
+        self.reset_keys();
+        self.persist_keys();
+    }
+
+    fn bind_key(&mut self, action: Action, key: Option<Binding>) {
+        match self.keys.bindings.bind(action, key) {
+            Ok(()) => self.save_keys(),
+            Err(e) => self.error = e,
+        }
+    }
+
+    fn mouse_shortcut(
+        &mut self,
+        button: MouseButton,
+        down: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let MouseButton::Navigate(direction) = button else {
+            return;
+        };
+        let side = direction.into();
+        if let Some(action) = self.keys.recording {
+            if down {
+                self.bind_key(action, Some(Binding::Mouse(side)));
+            }
+        } else if self.ready()
+            && (self.keys.bindings.global || w.is_window_active())
+            && let Some(action) = self.keys.mouse_event(side, down)
+        {
+            self.call_key(action, down);
+        } else {
+            return;
+        }
+        w.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
     }
 
     pub(super) fn call_shortcut(&mut self, event: &KeyDownEvent, typing: bool) -> bool {
@@ -102,16 +202,13 @@ impl Desk {
                 "backspace" | "delete" => None,
                 _ => {
                     let Some(key) = keys::hotkey(stroke) else {
-                        self.error = "请选择字母、数字、空格或 F1 至 F19。".into();
+                        self.error = keys::KEY_HINT.into();
                         return true;
                     };
-                    Some(key)
+                    Some(Binding::Keyboard(key))
                 }
             };
-            match self.keys.bindings.bind(action, key) {
-                Ok(()) => self.save_keys(),
-                Err(e) => self.error = e,
-            }
+            self.bind_key(action, key);
             return true;
         }
         if !self.ready() || event.prefer_character_input {
@@ -169,8 +266,16 @@ impl Desk {
                     .child(
                         chip(
                             ("bind", action as usize),
-                            "keyboard",
-                            if editing { "请按键…" } else { &label },
+                            if matches!(self.keys.bindings.get(action), Some(Binding::Mouse(_))) {
+                                "mouse"
+                            } else {
+                                "keyboard"
+                            },
+                            if editing {
+                                "请按键盘或侧键…"
+                            } else {
+                                &label
+                            },
                         )
                         .w(px(218.))
                         .justify_center()
@@ -187,22 +292,54 @@ impl Desk {
                     ),
             );
         }
+        let mut delays = col()
+            .rounded(px(16.))
+            .bg(rgb(PANEL))
+            .p(px(16.))
+            .gap(px(8.))
+            .child(bold("按住说话延迟", 16., WHITE));
+        for (slider, label) in self.talk_delays.iter().zip(["按下后开麦", "松开后关麦"]) {
+            let ms = slider.read(cx).value().start().round() as u16;
+            delays = delays.child(
+                row()
+                    .gap(px(14.))
+                    .h(px(32.))
+                    .child(text(label, 14., LIGHT).w(px(94.)))
+                    .child(
+                        fill().child(
+                            Slider::new(slider)
+                                .bg(rgb(ACCENT))
+                                .text_color(rgb(WHITE))
+                                .accessibility_label(label),
+                        ),
+                    )
+                    .child(
+                        bold(format!("{ms} 毫秒"), 14., ACCENT)
+                            .w(px(82.))
+                            .text_right(),
+                    ),
+            );
+        }
         let reset =
-            chip("default-keys", "refresh-cw", "恢复默认").on_click(cx.listener(|s, _, _, cx| {
+            chip("default-keys", "refresh-cw", "恢复默认").on_click(cx.listener(|s, _, w, cx| {
                 s.keys.bindings = Default::default();
+                for slider in &s.talk_delays {
+                    slider.update(cx, |v, cx| v.set_value(0., w, cx));
+                }
                 s.save_keys();
                 cx.notify();
             }));
         col()
-            .gap(px(14.))
+            .gap(px(11.))
             .when(!self.error.is_empty(), |c| c.child(text(self.error.clone(), 14., RED)))
             .child(rows)
+            .child(delays)
             .child(text(
-                "松开按键会恢复之前的麦克风状态。手动开关麦和接收声音的选择会保留到下次通话。",
+                "0 毫秒表示无延迟。松开后恢复原来的麦克风状态，按住静音始终立即生效。",
                 13., LIGHT,
             ))
             .child(text(
-                "后台支持功能键和带 Ctrl、Alt 或 Command 的组合键。单独的字母、数字和空格仅在前台且输入框未聚焦时生效。",
+                "后台支持鼠标侧键、功能键和带 Ctrl、Alt 或 Command 的组合键。单独的字母、数字和空格仅在前台且输入框未聚焦时生效。",
                 13., SOFT,
             ))
             .child(

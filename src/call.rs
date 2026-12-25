@@ -4,6 +4,7 @@ use crate::{Picture, client::Client, picture};
 use fourdm_audio::Audio;
 use fourdm_rtc::{Event, Session};
 use fourdm_screen::{Capture, Decoder};
+use fourdm_server::social::voice_rules;
 use serde_json::{Value as V, json};
 use std::{
     collections::BTreeMap,
@@ -15,7 +16,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use uuid::Uuid;
+mod network;
+use network::signaling;
 
 type Id = i64;
 const OPUS: u8 = 1;
@@ -35,6 +37,7 @@ pub struct Person {
 }
 #[derive(Default, Clone, PartialEq)]
 pub struct Live {
+    pub restrictions: i64,
     pub people: BTreeMap<Id, Person>,
     pub source: Option<Id>,
     pub fps: u32,
@@ -46,6 +49,10 @@ pub struct Live {
     pub encoder: String,
 }
 impl Live {
+    pub fn allows(&self, feature: i64) -> bool {
+        self.restrictions & feature == 0
+    }
+
     pub fn supports_h264(&self) -> bool {
         self.ready && self.people.values().all(|p| p.h264 != Some(false))
     }
@@ -195,128 +202,6 @@ impl Drop for Call {
     }
 }
 
-fn start_tunnel(
-    client: &Client,
-    ticket: &str,
-    relay: fourdm_rtc::Relay,
-    stop: Arc<AtomicBool>,
-    errors: Sender<Result<V, String>>,
-) -> std::io::Result<()> {
-    use fourdm_server::protocol::*;
-    let mut down = client.tunnel(RELAY_RECV, ticket)?;
-    let mut up = client.tunnel(RELAY_SEND, ticket)?;
-    let done = stop.clone();
-    let notify = errors.clone();
-    thread::spawn(move || {
-        while !done.load(Ordering::Acquire) {
-            match read_datagram(&mut down) {
-                Ok((0, _)) => continue,
-                Ok(packet) => {
-                    if relay.incoming.try_send(packet).is_ok() {
-                        let _ = relay.wake.wake();
-                    }
-                }
-                Err(_) => {
-                    if !done.load(Ordering::Acquire) {
-                        let _ = notify.send(Err("通话已结束或中继已断开".into()));
-                    }
-                    break;
-                }
-            }
-        }
-    });
-    thread::spawn(move || {
-        while !stop.load(Ordering::Acquire) {
-            let (peer, data) = match relay.outgoing.recv_timeout(Duration::from_secs(3)) {
-                Ok(packet) => packet,
-                Err(mpsc::RecvTimeoutError::Timeout) => (0, vec![]),
-                Err(_) => break,
-            };
-            if write_datagram(&mut up, peer, &data).is_err() {
-                let _ = errors.send(Err("中继发送失败".into()));
-                break;
-            }
-        }
-    });
-    Ok(())
-}
-
-fn signaling(
-    client: Client,
-    destination: V,
-    mut relay: Option<fourdm_rtc::Relay>,
-    stop: Arc<AtomicBool>,
-    out: Receiver<(Id, V)>,
-    input: Sender<Result<V, String>>,
-) {
-    let session = Uuid::new_v4().simple().to_string();
-    let rpc = |op: &str, to: Id, data: V| {
-        let mut req = json!({"op":op,"session":session,"to":to,"data":data});
-        if let Some(channel) = destination.get("channel") {
-            req["channel"] = channel.clone();
-        } else {
-            req["user"] = destination["user"].clone();
-            if op == "rtc_join" {
-                req["answer"] = destination["answer"].clone();
-            }
-        }
-        client.rpc(req)
-    };
-    let mut joined = false;
-    let mut last = Instant::now();
-    while !stop.load(Ordering::Acquire) {
-        match rpc(if joined { "rtc_poll" } else { "rtc_join" }, 0, V::Null) {
-            Ok(v) => {
-                joined = true;
-                if let Some(io) = relay.take()
-                    && let Err(e) = start_tunnel(
-                        &client,
-                        v["relay_ticket"].as_str().unwrap_or_default(),
-                        io,
-                        stop.clone(),
-                        input.clone(),
-                    )
-                {
-                    let _ = input.send(Err(format!("无法开启 TLS 中继 ({e})")));
-                    break;
-                }
-                last = Instant::now();
-                if input.send(Ok(v)).is_err() {
-                    break;
-                }
-            }
-            Err(e) if joined && e.starts_with("连接失败") && last.elapsed().as_secs() < 4 => (),
-            Err(e) => {
-                let _ = input.send(Err(e));
-                break;
-            }
-        }
-        let deadline = Instant::now() + Duration::from_millis(380);
-        loop {
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
-            let Ok((to, data)) =
-                out.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            else {
-                break;
-            };
-            if let Err(e) = rpc("rtc_signal", to, data)
-                && !e.contains("对方已离开")
-            {
-                let _ = input.send(Err(e));
-                break;
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-        }
-    }
-    if joined {
-        let _ = rpc("rtc_leave", 0, V::Null);
-    }
-}
-
 struct Job {
     destination: V,
     sound: Sound,
@@ -334,9 +219,16 @@ impl Drop for Job {
     }
 }
 
-fn apply_levels(audio: &mut Audio, sound: &Sound) {
+fn permitted_effect(sound: &Sound, restrictions: i64) -> fourdm_audio::Effect {
+    if restrictions & voice_rules::EFFECTS != 0 {
+        return Default::default();
+    }
+    sound.effect()
+}
+
+fn apply_levels(audio: &mut Audio, sound: &Sound, restrictions: i64) {
     let [mic, output, system] = sound.volumes;
-    audio.voice_effect(sound.effect());
+    audio.voice_effect(permitted_effect(sound, restrictions));
     audio.volumes(mic, output, system);
     let [ns, aec, agc] = sound.effects;
     audio.microphone_processing(ns.then_some(sound.noise_mode), aec, agc);
@@ -349,7 +241,7 @@ pub fn preview(sound: Sound, phase: Arc<AtomicU8>) -> Result<(), String> {
     }
     let mut audio = Audio::new_with_output(sound.output.as_deref())?;
     audio.select_input(sound.input.as_deref())?;
-    apply_levels(&mut audio, &sound);
+    apply_levels(&mut audio, &sound, 0);
     if cancelled() {
         return Ok(());
     }
@@ -415,7 +307,12 @@ impl Job {
         let (signals, out) = mpsc::channel();
         let (input, roster) = mpsc::channel();
         let (client, stop) = (self.client.clone(), self.stop.clone());
-        thread::spawn(move || signaling(client, destination, relay, stop, out, input));
+        let updates = self.tx.clone();
+        thread::spawn(move || {
+            signaling(client, destination, relay, stop, out, input, |message| {
+                let _ = updates.send(Update::Note(message.into()));
+            })
+        });
         let mut current = Live::default();
         let mut sound = self.sound.clone();
         let mut voice = self.voice.clone();
@@ -446,6 +343,31 @@ impl Job {
                 if v["id"] != self.me {
                     return Err("通话身份不匹配".into());
                 }
+                // The active call can outlive the selected community in the UI.
+                let restrictions = v["voice_restrictions"].as_i64().unwrap_or_default();
+                if restrictions != current.restrictions {
+                    current.restrictions = restrictions;
+                    if let Some(a) = &mut audio {
+                        a.voice_effect(permitted_effect(&sound, restrictions));
+                    }
+                    if !current.allows(voice_rules::SCREEN) {
+                        capture = None;
+                        for person in current.people.values_mut() {
+                            person.sharing = false;
+                        }
+                    }
+                    if !current.allows(voice_rules::SCREEN | voice_rules::SYSTEM)
+                        && let Some(a) = &mut audio
+                    {
+                        let _ = a.system_audio(false);
+                        for &id in current.people.keys() {
+                            a.remove(-id);
+                        }
+                    }
+                    if current.ready {
+                        self.note("频道通话权限已更新");
+                    }
+                }
                 if !current.ready {
                     current.ready = true;
                     current.deaf = voice.deaf;
@@ -454,7 +376,7 @@ impl Job {
                     if !cfg!(test) {
                         let mut engine =
                             Audio::configured(sound.input.as_deref(), sound.output.as_deref());
-                        apply_levels(&mut engine, &sound);
+                        apply_levels(&mut engine, &sound, current.restrictions);
                         engine.deafen(voice.deaf);
                         if voice.mic
                             && let Err(e) = engine.mic(true)
@@ -555,7 +477,7 @@ impl Job {
                             {
                                 self.note(e);
                             }
-                            apply_levels(a, &next);
+                            apply_levels(a, &next, current.restrictions);
                         }
                         sound = next;
                     }
@@ -581,6 +503,10 @@ impl Job {
                         }
                     }
                     Command::Share(h, fps, tier, system) => {
+                        if !current.allows(voice_rules::SCREEN) {
+                            self.note("此频道已禁用屏幕共享");
+                            continue;
+                        }
                         #[cfg(windows)]
                         if !crate::ffmpeg::ready() {
                             self.note("请先在设置的「屏幕共享」中下载 FFmpeg");
@@ -603,6 +529,7 @@ impl Job {
                                 height = h;
                                 capture = Some(c);
                                 if system == Some(true)
+                                    && current.allows(voice_rules::SYSTEM)
                                     && let Some(a) = &mut audio
                                 {
                                     match a.system_audio(true) {
@@ -672,7 +599,10 @@ impl Job {
                                     if bytes[0] == 0 && a.receive(id, &bytes[1..]) {
                                         speak.insert(id, Instant::now());
                                     }
-                                    if bytes[0] == 1 && p.sharing {
+                                    if bytes[0] == 1
+                                        && p.sharing
+                                        && current.restrictions & voice_rules::SYSTEM == 0
+                                    {
                                         a.receive(-id, &bytes[1..]);
                                     }
                                 }
@@ -691,7 +621,8 @@ impl Job {
                                     {
                                         a.remove(-id);
                                     }
-                                    p.sharing = v["share"] == true;
+                                    p.sharing = v["share"] == true
+                                        && current.restrictions & voice_rules::SCREEN == 0;
                                     p.h264 = v["h264"].as_bool();
                                     p.codec = v["codec"]
                                         .as_str()
@@ -865,17 +796,35 @@ mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream};
 
+    #[test]
+    fn channel_effect_bypass_preserves_presets_and_custom_pitch() {
+        for preset in [0, 3] {
+            let sound = Sound {
+                preset,
+                pitch: 5,
+                ..Default::default()
+            };
+            assert!(permitted_effect(&sound, voice_rules::SCREEN | voice_rules::SYSTEM).active());
+            assert!(!permitted_effect(&sound, voice_rules::EFFECTS).active());
+            assert!(permitted_effect(&sound, 0).active());
+        }
+    }
+
     /// A native peer publishes a synthetic JPEG. Exercise the actual server,
     /// signaling thread, WebRTC connection, decoder and GPUI frame handoff.
     #[test]
     fn native_call_receives_screen_and_observes_leave() {
-        call_screen(false)
+        call_screen(false, false)
     }
     #[test]
     fn tls_only_relay_transports_webrtc_screen_without_udp() {
-        call_screen(true)
+        call_screen(true, false)
     }
-    fn call_screen(secure: bool) {
+    #[test]
+    fn tls_call_recovers_after_lost_polls_and_cut_relay_streams() {
+        call_screen(true, true)
+    }
+    fn call_screen(secure: bool, interrupt: bool) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -896,12 +845,24 @@ mod tests {
             base.addr = format!("tls://{addr}");
             base.trust = Some(crate::client::make_config(Some(chain)).unwrap());
         }
+        let capture = Arc::new(AtomicBool::new(false));
+        let routing = capture.clone();
+        let offline = Arc::new(AtomicBool::new(false));
+        let blocked = offline.clone();
+        let (connections, sockets) = mpsc::channel();
         let worker = thread::spawn(move || {
             for socket in listener.incoming() {
                 if closed.load(Ordering::Acquire) {
                     break;
                 }
-                server.accept(socket.unwrap());
+                if blocked.load(Ordering::Acquire) {
+                    continue;
+                }
+                let socket = socket.unwrap();
+                if routing.load(Ordering::Acquire) {
+                    connections.send(socket.try_clone().unwrap()).unwrap();
+                }
+                server.accept(socket);
             }
         });
         if secure {
@@ -939,8 +900,9 @@ mod tests {
             .unwrap()["id"]
             .as_i64()
             .unwrap();
+        capture.store(interrupt, Ordering::Release);
         let call = Call::start(
-            alice,
+            alice.clone(),
             group,
             channel,
             "Voice".into(),
@@ -966,7 +928,15 @@ mod tests {
         let leave = Arc::new(AtomicBool::new(false));
         let done = leave.clone();
         let sender = thread::spawn(move || {
-            signaling(bob, json!({"channel":channel}), relay, done, out, input)
+            signaling(
+                bob,
+                json!({"channel":channel}),
+                relay,
+                done,
+                out,
+                input,
+                |_| {},
+            )
         });
         let mut jpeg = vec![];
         image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
@@ -977,6 +947,18 @@ mod tests {
             .into_bytes();
         let timeout = Instant::now() + Duration::from_secs(15);
         let mut connected = false;
+        let mut interrupted = false;
+        let mut recovering = false;
+        let mut restored = false;
+        let mut restriction_requested = false;
+        let mut restriction_seen = false;
+        let mut restriction_lifted = false;
+        let set_rules = |disabled: i64| {
+            alice
+                .rpc(json!({"op":"edit_channel","server":group,"channel":channel,
+                "name":"Voice","voice_restrictions":disabled}))
+                .unwrap();
+        };
         loop {
             assert!(Instant::now() < timeout, "no decoded screen frame");
             for msg in roster.try_iter() {
@@ -1005,16 +987,56 @@ mod tests {
                 peer.send(SCREEN, jpeg.clone());
             }
             for event in call.events.try_iter() {
-                if let Update::Done(reason) = event {
-                    panic!("{reason}");
+                match event {
+                    Update::Done(reason) => panic!("{reason}"),
+                    Update::Note(n) if n.contains("正在重连") => recovering = true,
+                    Update::Note(n) if n.contains("连接已恢复") => restored = true,
+                    Update::Live(state) if !state.allows(voice_rules::SCREEN) => {
+                        assert!(state.source.is_none() && !state.people[&b].sharing);
+                        if !restriction_seen {
+                            restriction_seen = true;
+                            set_rules(0);
+                        }
+                    }
+                    Update::Live(state) if restriction_seen && state.source == Some(b) => {
+                        restriction_lifted = true;
+                    }
+                    _ => {}
                 }
             }
-            if let Some((id, _)) = call.latest.lock().unwrap().take() {
+            let frame = call.latest.lock().unwrap().take();
+            if let Some((id, image)) = frame {
                 assert_eq!(id, b);
-                break;
+                // Keep publishing while the channel forbids screen sharing.
+                if !secure && !restriction_lifted {
+                    if !restriction_requested {
+                        restriction_requested = true;
+                        set_rules(voice_rules::SCREEN);
+                    }
+                    continue;
+                }
+                if !interrupt || (restored && image.size(0).width.0 == 320) {
+                    break;
+                }
+                if !interrupted {
+                    interrupted = true;
+                    capture.store(false, Ordering::Release);
+                    offline.store(true, Ordering::Release);
+                    for stream in sockets.try_iter() {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                    }
+                    thread::sleep(Duration::from_millis(1100));
+                    offline.store(false, Ordering::Release);
+                    // A new frame size rules out a buffered pre-outage frame.
+                    jpeg.clear();
+                    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+                        .encode_image(&image::RgbImage::new(320, 180))
+                        .unwrap();
+                }
             }
             thread::sleep(Duration::from_millis(40));
         }
+        assert!(!interrupt || (recovering && restored));
         leave.store(true, Ordering::Release);
         drop(signals);
         sender.join().unwrap();
@@ -1034,8 +1056,25 @@ mod tests {
                 break;
             }
         }
+        if interrupt {
+            // Hang up during a second outage, before a retry can succeed.
+            offline.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match call
+                    .events
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap()
+                {
+                    Update::Note(n) if n.contains("正在重连") => break,
+                    Update::Done(reason) => panic!("{reason}"),
+                    _ => {}
+                }
+            }
+        }
         // Wait for media cleanup before taking the test server down.
         call.stop.store(true, Ordering::Release);
+        offline.store(false, Ordering::Release);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let update = call
@@ -1048,6 +1087,23 @@ mod tests {
             }
         }
         drop(call);
+        if interrupt {
+            // The server should see a leave, not have to wait 20s for expiry.
+            loop {
+                let channels = alice.rpc(json!({"op":"channels","server":group})).unwrap();
+                let room = channels["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["id"] == channel)
+                    .unwrap();
+                if room["participants"].as_array().is_none_or(Vec::is_empty) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "call still active after hangup");
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
         stop.store(true, Ordering::Release);
         let _ = TcpStream::connect(addr);
         worker.join().unwrap();

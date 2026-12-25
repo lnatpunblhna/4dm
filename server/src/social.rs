@@ -33,6 +33,34 @@ pub use groups::permissions;
 use groups::{allow, channel_rights, rights};
 use permissions as perm;
 
+/// Channel-wide restrictions, independent of a member's permission to join.
+pub mod voice_rules {
+    pub const EFFECTS: i64 = 1;
+    pub const SCREEN: i64 = 2;
+    pub const SYSTEM: i64 = 4;
+    pub const ALL: i64 = EFFECTS | SCREEN | SYSTEM;
+}
+
+fn save_voice_rules(db: &Connection, channel: Id, q: &Value) -> Result<()> {
+    let Some(value) = q.get("voice_restrictions") else {
+        return Ok(());
+    };
+    let disabled = value
+        .as_i64()
+        .filter(|v| (0..=voice_rules::ALL).contains(v))
+        .ok_or(Client("无效的语音频道权限"))?;
+    if db.execute(
+        "INSERT INTO voice_restrictions(channel,disabled)
+         SELECT id,?2 FROM channels WHERE id=?1 AND kind='voice'
+         ON CONFLICT(channel) DO UPDATE SET disabled=excluded.disabled",
+        [channel, disabled],
+    )? == 0
+    {
+        return Err(Client("只能为语音频道设置通话权限"));
+    }
+    Ok(())
+}
+
 fn id(q: &Value, k: &str) -> Result<Id> {
     q[k].as_i64().filter(|v| *v > 0).ok_or(Client("无效的编号"))
 }
@@ -222,7 +250,7 @@ impl Social {
         if op == "hello" {
             return Ok(
                 json!({"version":env!("CARGO_PKG_VERSION"),"registration":self.registration,"message_tools":true,
-                "message_collections":true,"reactions":REACTIONS,"direct_calls":true,"profiles":true,"role_groups":true,"inbox":true,"threads":true,"send_receipts":true,"account_controls":true,"custom_invites":true,"community_edits":true}),
+                "message_collections":true,"reactions":REACTIONS,"direct_calls":true,"profiles":true,"role_groups":true,"inbox":true,"threads":true,"send_receipts":true,"account_controls":true,"custom_invites":true,"community_edits":true,"voice_rules":true}),
             );
         }
         if op == "register" && !self.registration {
@@ -548,9 +576,21 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
         }
         "voice_auth" => {
             let channel = id(q, "channel")?;
-            let (name,server):(String,i64)=db.query_row("SELECT u.name,c.server FROM channels c JOIN memberships m ON m.server=c.server JOIN users u ON u.id=m.user WHERE c.id=? AND m.user=? AND c.kind='voice'",[channel,me],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(Client("不是语音频道或无权加入"))?;
+            let (name, server, disabled): (String, Id, i64) = db
+                .query_row(
+                    "SELECT u.name,c.server,coalesce(v.disabled,0) FROM channels c
+                 JOIN memberships m ON m.server=c.server JOIN users u ON u.id=m.user
+                 LEFT JOIN voice_restrictions v ON v.channel=c.id
+                 WHERE c.id=? AND m.user=? AND c.kind='voice'",
+                    [channel, me],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+                .ok_or(Client("不是语音频道或无权加入"))?;
             allow(rights(db, server, me)?, perm::VOICE)?;
-            return Ok(json!({"id":me,"name":name,"channel":channel,"server":server}));
+            return Ok(
+                json!({"id":me,"name":name,"channel":channel,"server":server,"voice_restrictions":disabled}),
+            );
         }
         _ => (),
     }
@@ -561,14 +601,17 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
             db,
             "SELECT c.id,c.name,c.kind,
              (SELECT count(*) FROM messages t WHERE t.channel=c.id AND t.sender!=?2
-              AND t.id>coalesce(r.last_id,0))
+              AND t.id>coalesce(r.last_id,0)), coalesce(v.disabled,0)
              FROM channels c LEFT JOIN channel_reads r ON r.channel=c.id AND r.reader=?2
+             LEFT JOIN voice_restrictions v ON v.channel=c.id
              WHERE c.server=?1 ORDER BY c.id",
             [server, me],
             |r| {
-                Ok(
-                    json!({"id":r.get::<_,Id>(0)?,"name":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"unread":r.get::<_,Id>(3)?}),
-                )
+                let mut item = json!({"id":r.get::<_,Id>(0)?,"name":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"unread":r.get::<_,Id>(3)?});
+                if item["kind"] == "voice" {
+                    item["voice_restrictions"] = json!(r.get::<_, i64>(4)?);
+                }
+                Ok(item)
             },
         ),
         "members" => {
@@ -646,7 +689,9 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
             {
                 return Err(Client("同名频道已存在"));
             }
-            Ok(json!({"id":db.last_insert_rowid()}))
+            let channel = db.last_insert_rowid();
+            save_voice_rules(db, channel, q)?;
+            Ok(json!({"id":channel}))
         }
         "edit_channel" => {
             allow(rights(db, server, me)?, perm::CHANNELS)?;
@@ -657,7 +702,10 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
                 params![name, server, channel],
             ) {
                 Ok(0) => Err(Client("频道不存在")),
-                Ok(_) => Ok(json!({"ok":true})),
+                Ok(_) => {
+                    save_voice_rules(db, channel, q)?;
+                    Ok(json!({"ok":true}))
+                }
                 Err(e)
                     if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) =>
                 {

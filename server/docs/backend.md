@@ -1,4 +1,4 @@
-# 4dm 1.0.3 服务端与接口
+# 4dm 1.0.4 服务端与接口
 
 ## 社区身份组权限
 
@@ -96,7 +96,7 @@ docker load -i 4dm-server-linux-amd64.tar.gz
 docker run -d --name fourdm --init --restart unless-stopped \
   --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
   -v fourdm-data:/data -p 127.0.0.1:47830:47830 -p 127.0.0.1:8787:8787 \
-  localhost/4dm-server:1.0.3 --web 0.0.0.0:8787
+  localhost/4dm-server:1.0.4 --web 0.0.0.0:8787
 ```
 
 Compose 停服备份示例（在仓库根目录执行）。
@@ -205,8 +205,8 @@ print(rpc({"op": "hello"}))
 | leave_server | server | 成功，owner 不可退出 |
 | rotate_invite | server, invite（可选） | invite，旧码失效，需轮换邀请码权限 |
 | channels | server | 频道列表，每项包含 id, name, kind, unread，正在通话的语音频道还会返回 participants 用户 ID 数组，需社区成员 |
-| create_channel | server, name, kind | id，kind 为 text 或 voice，需管理频道权限 |
-| edit_channel | server, channel, name | ok，仅改名，保留频道类型和历史，需管理频道权限 |
+| create_channel | server, name, kind, voice_restrictions（可选） | id，kind 为 text 或 voice，需管理频道权限 |
+| edit_channel | server, channel, name, voice_restrictions（可选） | ok，保留频道类型和历史，需管理频道权限 |
 | delete_channel | server, channel | 成功，删除频道及所属消息、附件和信令，需管理频道权限 |
 | members | server | 成员列表，每项包含 id, name, role，需社区成员 |
 | set_role | server, user, role | 成功，限 owner 将其他成员设为 admin 或 member |
@@ -258,14 +258,20 @@ print(rpc({"op": "hello"}))
 
 | op | 其他请求字段 | 成功响应 |
 |---|---|---|
-| voice_auth | channel | id, name, server, channel |
-| rtc_join | channel, session | id, name, peers, signals |
-| rtc_poll | channel, session | id, name, peers, signals |
+| voice_auth | channel | id, name, server, channel, voice_restrictions |
+| rtc_join | channel, session | id, name, peers, signals, voice_restrictions |
+| rtc_poll | channel, session | id, name, peers, signals, voice_restrictions |
 | rtc_signal | channel, session, to, data | 正常入队时返回成功，负载过高时额外返回 retry，to 是同一通话中另一位用户的 ID |
 | rtc_leave | channel, session | 成功 |
 | rtc_decline | user, session, answer | 成功，关闭当前待接来电 |
 
+当 `hello.voice_rules` 为真时，`channels` 中的语音频道含整数 `voice_restrictions`，取值为 0–7。按位合并禁用项，1 禁用内置变音，2 禁用屏幕共享（连同系统声音），4 单独禁用系统声音共享。默认 0，编辑时省略则保留已有规则。文字频道拒绝该字段。规则适用于本频道全体成员。
+
+支持限制的客户端在加入、轮询和发送信令时携带 `"voice_rules": true`。服务端拒绝不支持当前限制的客户端，网页端只需支持屏幕共享限制。桌面和网页客户端按加入与每次轮询返回的 `voice_restrictions` 更新媒体处理。服务端拒绝被禁用的网页屏幕共享信令。点对点媒体由客户端处理，服务端无法鉴别外部变声器或验证修改版客户端的麦克风音频来源。
+
 TLS 模式使用 `rtc_join` 返回的 `relay_ticket` 建立两个独立 TLS 流。票据只对应当前成员的本次通话，禁止记录或分享。发送流先发 `ECH2` 加字节 4，接收流用字节 5。收到 `ECH2` 后发送 32 个 ASCII 字节的票据，收到字节 1 表示绑定完成。每个方向只允许绑定一次。随后每帧为大端 8 字节用户 ID、大端 2 字节数据长度和最多 4096 字节的数据报。发送时 ID 是目标，接收时 ID 是服务端确认的来源。空帧用于保活。客户端仍需定期轮询信令。
+
+原生端的中继流断开时，在原通话的 `rtc_poll` 中附加 `"renew_relay": true`。服务端确认登录、访问权限和通话标识仍有效后，返回新的 `relay_ticket`，同时撤销旧票据和双向路由。客户端使用新票据重建两个流，继续处理该次轮询返回的成员和信令。普通轮询不会更换票据。旧服务端可能忽略此字段，未收到新票据时需手动重新加入。客户端不会通过自动发送 `rtc_join` 恢复已结束的通话。
 
 语音频道不设固定人数上限。每对成员都需要建立 WebRTC 连接，实际可用规模取决于客户端性能和上行带宽。`peers` 为除本人之外的成员数组，元素含 `id, name`。`signals` 为排队的信令数组，元素含 `from, data`，返回时清空。建议每 500 毫秒轮询一次。20 秒未刷新会话将在下一次信令请求时回收，离开、踢出或注销时清除对应成员的未取信令。
 

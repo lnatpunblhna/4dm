@@ -263,6 +263,18 @@ impl Calls {
         // Browser media tracks and native data channels are incompatible.
         // Positive IDs are reserved for native calls. DMs use two positive IDs.
         let web = op.starts_with("web_");
+        let disabled = auth["voice_restrictions"].as_i64().unwrap_or_default();
+        let screen_blocked = disabled & crate::social::voice_rules::SCREEN != 0;
+        // Older clients cannot apply a new restriction, even mid-call.
+        if (screen_blocked || (!web && disabled != 0))
+            && command["voice_rules"] != true
+            && !matches!(op, "rtc_leave" | "web_leave")
+        {
+            return json!({"error":"此频道限制了通话功能，请更新客户端或刷新网页"});
+        }
+        if op == "web_signal" && screen_blocked && command["data"]["source"] == "screen" {
+            return json!({"error":"此频道已禁用屏幕共享"});
+        }
         let op = match op {
             "web_join" => "rtc_join",
             "web_decline" => "rtc_decline",
@@ -367,7 +379,15 @@ impl Calls {
                 json!({"ok":true})
             }
             "rtc_join" | "rtc_poll" => {
-                let ticket = (op == "rtc_join" && !web).then(|| me.ticket.clone());
+                // Renew only after checking the existing call, login and session.
+                // Rotating the ticket invalidates both old routes atomically.
+                let renew = !web && op == "rtc_poll" && command["renew_relay"] == true;
+                if renew {
+                    me.ticket = uuid::Uuid::new_v4().simple().to_string();
+                    me.sending = false;
+                    me.delivery = None;
+                }
+                let ticket = (!web && (op == "rtc_join" || renew)).then(|| me.ticket.clone());
                 let signals = me.inbox.drain();
                 let peers: Vec<_> = members
                     .iter()
@@ -380,7 +400,7 @@ impl Calls {
                         peer
                     })
                     .collect();
-                json!({"id":user,"name":auth["name"],"peers":peers,"signals":signals,"relay_ticket":ticket})
+                json!({"id":user,"name":auth["name"],"peers":peers,"signals":signals,"relay_ticket":ticket,"voice_restrictions":disabled})
             }
             _ => json!({"error":"不支持的语音操作"}),
         }
@@ -424,6 +444,47 @@ mod tests {
         assert!(calls.live(&recv));
         calls.revoke("delete_channel", &json!({"channel":4}), 2, &[2]);
         assert!(!calls.live(&recv));
+    }
+
+    #[test]
+    fn relay_renewal_requires_the_live_session_and_revokes_both_routes() {
+        let calls = Calls::default();
+        let auth = json!({"id":1,"channel":4,"server":7,"name":"peer"});
+        let mut command = json!({"op":"rtc_join","session":"a".repeat(32)});
+        let ticket = |reply: Value| -> [u8; 32] {
+            reply["relay_ticket"]
+                .as_str()
+                .unwrap()
+                .as_bytes()
+                .try_into()
+                .unwrap()
+        };
+        let old = ticket(calls.rtc(auth.clone(), &[1], &command));
+        let send = calls.attach(&old, None).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let receive = calls.attach(&old, Some(tx)).unwrap();
+        command["op"] = json!("rtc_poll");
+        assert!(calls.rtc(auth.clone(), &[1], &command)["relay_ticket"].is_null());
+        command["renew_relay"] = json!(true);
+        assert!(calls.rtc(auth.clone(), &[2], &command)["error"].is_string());
+        let mut other = command.clone();
+        other["session"] = json!("b".repeat(32));
+        assert!(calls.rtc(auth.clone(), &[1], &other)["error"].is_string());
+        assert!(calls.live(&send) && calls.live(&receive));
+        let fresh = ticket(calls.rtc(auth.clone(), &[1], &command));
+        assert_ne!(old, fresh);
+        assert!(!calls.live(&send) && !calls.live(&receive));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(calls.attach(&old, None).is_none());
+        let new_route = calls.attach(&fresh, None).unwrap();
+        assert!(calls.attach(&fresh, None).is_none());
+        calls.revoke("kick", &json!({"server":7,"user":1}), 2, &[2]);
+        assert!(!calls.live(&new_route));
+        assert!(calls.rtc(auth, &[1], &command)["error"].is_string());
+        assert!(calls.0.lock().unwrap().is_empty());
     }
 
     #[test]

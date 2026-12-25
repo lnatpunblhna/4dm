@@ -3,7 +3,7 @@
 export function browserCall({ $, el, btn, api, notice, refresh }) {
   let current = null;
   const request = (c, op, extra = {}, keepalive = false) =>
-    api("web_" + op, { ...c.target, session: c.session, ...extra }, keepalive);
+    api("web_" + op, { ...c.target, session: c.session, voice_rules: true, ...extra }, keepalive);
   function tile(name, local) {
     const video = el("video"),
       caption = el("figcaption", "truncate", name);
@@ -78,7 +78,8 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
         enabled ? "active" : "",
       );
       b.setAttribute("aria-pressed", enabled);
-      b.disabled = c.changing;
+      b.disabled = c.changing || (device === "screen" && c.screenBlocked);
+      if (device === "screen" && c.screenBlocked) b.title = "此频道已禁用屏幕共享";
       buttons.push(b);
     }
     buttons.push(btn("离开通话", "exit", () => leave(), "danger"));
@@ -95,6 +96,7 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
   }
   async function toggle(c, device) {
     if (c !== current || c.changing) return;
+    if (device === "screen" && c.screenBlocked) return;
     const kind = device === "audio" ? "audio" : "video";
     const enable = kind === "audio" ? !c.audio : c.source !== device;
     c.changing = true;
@@ -111,7 +113,7 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
                   : { video: { width: { ideal: 960 } } },
               );
         next = stream.getTracks()[0];
-        if (current !== c) {
+        if (current !== c || (device === "screen" && c.screenBlocked)) {
           next.stop();
           return;
         }
@@ -188,8 +190,20 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
       });
     await signal(c, p, { description: pc.localDescription, ...media(c) });
   }
-  async function update(c, { peers, signals }) {
+  async function update(c, { peers, signals, voice_restrictions = 0 }) {
     if (c !== current) return;
+    c.screenBlocked = !!(voice_restrictions & 2);
+    if (c.screenBlocked && c.source === "screen") {
+      c.video.stop();
+      c.video = c.source = null;
+      c.local.video.srcObject = null;
+      c.local.display(false);
+      for (const p of c.peers.values()) {
+        p.video?.sender.replaceTrack(null).catch(() => {});
+        signal(c, p, media(c)).catch(() => {});
+      }
+      notice("频道已禁用屏幕共享，已停止共享");
+    }
     for (const [id, p] of c.peers)
       if (!peers.some((u) => u.id === id && u.generation === p.generation)) drop(c, id);
     const tasks = [];
@@ -201,7 +215,7 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
       }
       for (const { from, data } of signals) {
         if (from !== user.id) continue;
-        p.tile.display(!!data.source);
+        p.source = data.source;
         p.tile.caption.textContent = user.name + (data.mic ? "" : " · 已静音");
         const sdp = data.description;
         if (!sdp || sdp.type !== (c.uid < from ? "answer" : "offer")) continue;
@@ -220,6 +234,10 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
           })(),
         );
       }
+    }
+    for (const p of c.peers.values()) {
+      if (c.screenBlocked && p.source === "screen") p.source = null;
+      p.tile.display(!!p.source);
     }
     controls(c);
     const results = await Promise.allSettled(tasks);

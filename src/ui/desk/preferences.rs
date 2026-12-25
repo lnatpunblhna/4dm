@@ -87,7 +87,7 @@ impl Section {
             ),
             Self::Keys => Scene::new(
                 "快捷键",
-                "点击快捷键后按下新组合，Esc 取消，退格键清除。",
+                "点击快捷键后按键盘或鼠标侧键，Esc 取消，退格键清除。",
                 "keyboard",
                 0x525796,
                 Art::Keys,
@@ -135,6 +135,7 @@ impl Desk {
                             && s.in_call()
                             && s.call.as_ref().is_some_and(|c| {
                                 resume == Some(c.started)
+                                    && c.live.allows(voice_rules::SCREEN)
                                     && c.live.source.is_none()
                                     && !c.live.sharing
                             })
@@ -418,7 +419,9 @@ impl Desk {
                     .child(icon(entry.icon, 19., if on { ACCENT } else { SOFT }))
                     .child(bold(entry.title, 14., if on { WHITE } else { LIGHT }))
                     .when(
-                        section == Section::Studio && self.audio.prefs.effect().active(),
+                        section == Section::Studio
+                            && self.studio_allowed()
+                            && self.audio.prefs.effect().active(),
                         |b| {
                             b.child(fill())
                                 .child(div().size(px(7.)).rounded_full().bg(rgb(MINT)))

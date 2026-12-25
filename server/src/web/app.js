@@ -122,14 +122,14 @@ function notice(text) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => ($("toast").hidden = true), 3900);
 }
-function promptForm(title, hint, fn, value = "", multiline = false) {
+function promptForm(title, hint, fn, value = "", multiline = false, extra = null) {
   const input = el(multiline ? "textarea" : "input"),
     submit = el("button", "primary", title);
   input.value = value;
   input.placeholder = hint;
   input.required = true;
   if (multiline) input.rows = 6;
-  const form = el("form", "", input, submit);
+  const form = el("form", "", input, ...(extra ? [extra] : []), submit);
   form.onsubmit = action(async (e) => {
     e.preventDefault();
     submit.disabled = true;
@@ -480,11 +480,12 @@ function addServer() {
 }
 function addChannel(kind) {
   const id = serverId;
+  const rules = kind === "voice" ? settings.voicePermissions() : null;
   promptForm(kind === "voice" ? "创建语音频道" : "创建文字频道", "频道名称", async (name) => {
-    const result = await api("create_channel", { server: id, name, kind });
+    const result = await api("create_channel", { server: id, name, kind, voice_restrictions: rules?.value() });
     await refreshNav();
     if (serverId === id) openRoom(channels.find((c) => c.id === result.id));
-  });
+  }, "", false, rules?.node);
 }
 function addFriend(name = "") {
   promptForm(
@@ -658,6 +659,7 @@ async function refreshNav() {
   const previousRights = server()?.permissions;
   installNav(next);
   const active = room?.kind && channels.find((c) => c.id === room.id);
+  if (active) room.voice_restrictions = active.voice_restrictions;
   if (active && active.name !== room.name) {
     room.name = active.name;
     $("title").querySelector("span").textContent = active.name;

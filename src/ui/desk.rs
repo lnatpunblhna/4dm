@@ -14,7 +14,7 @@ use station::{Station, entrance};
 mod updates;
 use chat::{History, unread, unread_badge};
 use collections::Collection;
-use fourdm_server::social::permissions as perm;
+use fourdm_server::social::{permissions as perm, voice_rules};
 mod voice;
 use super::*;
 use crate::call::Command;
@@ -216,6 +216,7 @@ pub struct Desk {
     draft: Entity<InputState>,
     shortcuts: FocusHandle,
     keys: crate::keys::Keys,
+    talk_delays: [Entity<component::slider::SliderState>; 2],
     file: Option<PathBuf>,
     avatars: [Picture; 4],
     station: Station,
@@ -233,6 +234,8 @@ pub struct Desk {
     account_controls: bool,
     custom_invites: bool,
     community_edits: bool,
+    voice_rules_supported: bool,
+    voice_rules_draft: Option<i64>,
     password_fields: Option<[Entity<InputState>; 3]>,
     group_mask: i64,
     updates: updates::Updates,
@@ -361,6 +364,7 @@ impl Desk {
             plugin_error = e;
             Plugins::default()
         });
+        let keys = crate::keys::Keys::load();
         let mut s = Self {
             close_settings: close::install(win, cx),
             page: if settings::FIXED {
@@ -383,7 +387,8 @@ impl Desk {
             invite_code,
             draft,
             shortcuts: cx.focus_handle(),
-            keys: crate::keys::Keys::load(),
+            talk_delays: shortcuts::delay_sliders(&keys.bindings, cx),
+            keys,
             file: None,
             avatars,
             scroll: ScrollHandle::new(),
@@ -397,6 +402,8 @@ impl Desk {
             account_controls: false,
             custom_invites: false,
             community_edits: false,
+            voice_rules_supported: false,
+            voice_rules_draft: None,
             password_fields: None,
             group_mask: perm::MEMBER,
             updates: updates::Updates::new(),
@@ -476,6 +483,12 @@ impl Desk {
         }
         if let Some(call) = &mut self.call {
             let (dirty, note, mic_failed) = call.tick(&mut self.frame, win);
+            if !call.live.allows(voice_rules::SCREEN | voice_rules::SYSTEM) {
+                self.system_audio = false;
+            }
+            if !call.live.allows(voice_rules::SCREEN) && self.modal == Some(Dialog::Sharing) {
+                self.modal = None;
+            }
 
             if let Some(Dialog::Volume(id)) = self.modal
                 && !call.live.people.contains_key(&id)
@@ -722,6 +735,7 @@ impl Desk {
                 self.account_controls = v["account_controls"] == true;
                 self.custom_invites = v["custom_invites"] == true;
                 self.community_edits = v["community_edits"] == true;
+                self.voice_rules_supported = v["voice_rules"] == true;
                 if !["0.7.", "0.8.", "1.0."]
                     .iter()
                     .any(|prefix| st(&v, "version").starts_with(prefix))
@@ -780,7 +794,7 @@ impl Desk {
             "delete_channel" | "remove_friend" => {
                 self.data.target = 0;
             }
-            "edit_channel" => self.notify("频道名称已更新"),
+            "edit_channel" => self.notify("频道设置已更新"),
             "edit_server" if v["invite"].is_null() => self.notify("社区名称已更新"),
             "rotate_invite" | "edit_server" => {
                 cx.write_to_clipboard(ClipboardItem::new_string(st(&v, "invite")));
@@ -922,6 +936,7 @@ impl Desk {
         }
         self.modal = Some(d);
         self.error.clear();
+        self.voice_rules_draft = None;
         let initial = match d {
             Dialog::EditCommunity(server) => st(find(&self.data.servers, server), "name"),
             Dialog::EditChannel(channel) => st(find(&self.data.channels, channel), "name"),
@@ -1057,6 +1072,11 @@ impl Desk {
             }
             _ => return,
         };
+        if matches!(self.modal, Some(Dialog::Voice | Dialog::EditChannel(_)))
+            && let Some(disabled) = self.voice_rules_draft
+        {
+            cmd["voice_restrictions"] = json!(disabled);
+        }
         if let Some(input) = self.invite_input() {
             cmd["invite"] = json!(value(input, cx));
         }
@@ -1942,9 +1962,20 @@ impl Desk {
         }
         if d.server > 0 && d.can(perm::CHANNELS) && n != 0 {
             if self.community_edits {
-                head = head.child(tool("edit-channel", "pencil", "编辑频道").on_click(
-                    cx.listener(move |s, _, w, cx| s.open(Dialog::EditChannel(n), w, cx)),
-                ));
+                head = head.child(
+                    tool(
+                        "edit-channel",
+                        "pencil",
+                        if voice && self.voice_rules_supported {
+                            "编辑频道与通话权限"
+                        } else {
+                            "编辑频道"
+                        },
+                    )
+                    .on_click(
+                        cx.listener(move |s, _, w, cx| s.open(Dialog::EditChannel(n), w, cx)),
+                    ),
+                );
             }
             head = head.child(tool("delete-channel", "trash", "删除频道").on_click(
                 cx.listener(move |s, _, w, cx| s.open(Dialog::Confirm("delete_channel", n), w, cx)),
@@ -2336,11 +2367,7 @@ impl Desk {
             Dialog::EditCommunity(_) => ("编辑社区", "社区名称 · 最长 48 字", "保存修改"),
             Dialog::EditChannel(_) => ("编辑频道", "频道名称 · 最长 48 字", "保存修改"),
             Dialog::Channel => ("新建文字频道", "输入频道名称", "创建文字频道"),
-            Dialog::Voice => (
-                "新建语音频道",
-                "输入频道名称。加入后可语音聊天或共享屏幕。",
-                "创建语音频道",
-            ),
+            Dialog::Voice => ("新建语音频道", "频道名称 · 最长 48 字", "创建语音频道"),
             Dialog::Friend => ("添加好友", "输入对方的完整用户名。", "发送申请"),
             Dialog::Sharing => (
                 "共享主屏幕",
@@ -2576,6 +2603,19 @@ impl Desk {
             Dialog::Confirm(..) => (),
             _ => card = card.child(field(&self.arg, "pencil", self.busy)),
         }
+        if self.voice_rules_supported {
+            let rules = match d {
+                Dialog::Voice => Some(0),
+                Dialog::EditChannel(id) => {
+                    find(&self.data.channels, id)["voice_restrictions"].as_i64()
+                }
+                _ => None,
+            };
+            if let Some(disabled) = rules {
+                card = card
+                    .child(self.voice_rules_editor(self.voice_rules_draft.unwrap_or(disabled), cx));
+            }
+        }
         if let Some(input) = self.invite_input() {
             let hint = if matches!(d, Dialog::EditCommunity(_)) {
                 card = card.child(text(
@@ -2675,6 +2715,7 @@ impl Render for Desk {
         let home = self.page == Page::Home;
         let mut root = col()
             .track_focus(&self.shortcuts)
+            .child(shortcuts::mouse_listener(cx))
             .capture_key_down(
                 cx.listener(|s, event: &KeyDownEvent, w, cx| s.shortcut(event, w, cx)),
             )
@@ -2716,8 +2757,7 @@ impl Render for Desk {
             }
             if self.in_call() {
                 let call = self.call.as_ref().unwrap();
-                content =
-                    content.child(self.voice_view(call, f32::from(w.viewport_size().width), cx));
+                content = content.child(self.voice_view(call, w, cx));
                 if self.show_chat && !expanded {
                     content = content.child(
                         div()

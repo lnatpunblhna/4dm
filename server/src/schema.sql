@@ -40,6 +40,12 @@ CREATE TABLE IF NOT EXISTS channels (
     UNIQUE(server,name,kind)
 );
 
+-- Missing rows allow all features, including for channels created before this table.
+CREATE TABLE IF NOT EXISTS voice_restrictions (
+    channel INTEGER PRIMARY KEY REFERENCES channels ON DELETE CASCADE,
+    disabled INTEGER NOT NULL CHECK(disabled BETWEEN 0 AND 7)
+);
+
 CREATE TABLE IF NOT EXISTS friends (
     sender INTEGER NOT NULL REFERENCES users,
     recipient INTEGER NOT NULL REFERENCES users,

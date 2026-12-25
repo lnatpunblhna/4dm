@@ -38,6 +38,30 @@ fn profile() -> io::Result<PathBuf> {
         .map(PathBuf::from)
         .ok_or(io::ErrorKind::NotFound.into())
 }
+
+// Call sites supply only operation names, error categories and elapsed times.
+// Never log server replies, addresses, session IDs, tickets or media.
+pub fn log_voice(event: &str) {
+    if !cfg!(test)
+        && let Ok(root) = profile()
+    {
+        let _ = append_voice_log(&root.join("4dm"), event);
+    }
+}
+
+fn append_voice_log(dir: &Path, event: &str) -> io::Result<()> {
+    use io::Write;
+    fs::create_dir_all(dir)?;
+    let path = dir.join("voice.log");
+    if fs::metadata(&path).is_ok_and(|m| m.len() >= 128 * 1024) {
+        fs::rename(&path, dir.join("voice.previous.log"))?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(file, "{} {event}", jiff::Timestamp::now())
+}
 fn read_setting(root: &Path, name: &str) -> io::Result<String> {
     match fs::read_to_string(root.join("4dm").join(name)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -244,6 +268,23 @@ impl Sound {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn voice_log_rotates_and_keeps_one_previous_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = dir.join("voice.log");
+        let previous = dir.join("voice.previous.log");
+        fs::write(&previous, "old").unwrap();
+        fs::write(&path, vec![0; 128 * 1024]).unwrap();
+        append_voice_log(dir, "relay ConnectionReset").unwrap();
+        assert_eq!(fs::metadata(previous).unwrap().len(), 128 * 1024);
+        assert!(
+            fs::read_to_string(path)
+                .unwrap()
+                .ends_with("relay ConnectionReset\n")
+        );
+    }
+
     #[test]
     fn call_preferences_are_scoped_and_bounded() {
         let root = tempfile::tempdir().unwrap();
