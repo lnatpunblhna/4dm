@@ -41,11 +41,25 @@ def web_check(port, alice, bob, channel, thread):
     assert alice.messages(channel) == thread["items"]
     voice = next(c["id"] for c in alice.channels(alice.request("servers")["items"][0]["id"])
                  if c["kind"] == "voice")
-    seat = {"channel": voice, "session": "a" * 32}
-    alice.request("rtc_join", **seat)
-    assert post("/api", dict(seat, op="web_join"), bob.token)["peers"] == []
-    assert alice.request("rtc_poll", **seat)["peers"] == []
+    seat = {"channel": voice, "session": "a" * 32, "mixed_voice": True, "voice_rules": True}
+    native = alice.request("rtc_join", **seat)
+    web = post("/api", dict(seat, op="web_join"), bob.token)
+    desktop_peer, = web["peers"]
+    assert desktop_peer["id"] == native["id"] and desktop_peer["web"] is False
+    browser_peer, = alice.request("rtc_poll", **seat)["peers"]
+    assert browser_peer["id"] == web["id"] and browser_peer["web"] is True
+    room = next(c for c in alice.channels(alice.request("servers")["items"][0]["id"])
+                if c["id"] == voice)
+    assert sorted(room["participants"]) == sorted([native["id"], web["id"]])
+    alice.request("rtc_signal", **seat, to=web["id"], generation=browser_peer["generation"],
+                  data={"seq": 1})
+    assert post("/api", dict(seat, op="web_poll"), bob.token)["signals"] == [
+        {"from": native["id"], "data": {"seq": 1}}]
+    assert post("/api", dict(seat, op="web_signal", to=native["id"],
+                             generation=desktop_peer["generation"], data={"seq": 2}), bob.token)["ok"]
+    assert alice.request("rtc_poll", **seat)["signals"] == [{"from": web["id"], "data": {"seq": 2}}]
     alice.request("rtc_leave", **seat)
+    assert post("/api", dict(seat, op="web_poll"), bob.token)["peers"] == []
     assert post("/api", dict(seat, op="web_leave"), bob.token)["ok"]
 
 
