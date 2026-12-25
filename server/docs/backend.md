@@ -1,10 +1,12 @@
-# 4dm 1.0.2 服务端与接口
+# 4dm 1.0.3 服务端与接口
 
 ## 社区身份组权限
 
 `hello.role_groups` 为真时，`servers` 各项返回 `permissions`。未获查看权限时 `invite` 为 null。成员项包含可空的 `group` 和 `group_name`。所有者请求 `members` 还得到顶层 `groups` 数组，每项含 id、name 和 permissions。
 
-权限按位组合，发言及编辑 1，上传 2，添加回应 4，加入语音 8，获取邀请码 16，置顶 32，删除他人消息 64，管理频道 128，轮换邀请码 256，移出无自定义组的普通成员 512。上传依赖发言，轮换依赖获取邀请码。普通成员默认 31，管理员及所有者为 1023。仅所有者可以改身份组或提升管理员。管理员可移除包括自定义组在内的普通成员。撤销语音权限时清除该社区相应会话。群组不影响好友通话和私信。
+权限按位组合，发言及编辑 1，上传 2，添加回应 4，加入语音 8，获取邀请码 16，置顶 32，删除他人消息 64，管理频道（创建、改名、删除）128，轮换邀请码 256，移出无自定义组的普通成员 512，编辑社区名称 1024。上传依赖发言，轮换依赖获取邀请码。普通成员默认 31，管理员及所有者为 2047。仅所有者可以改身份组或提升管理员。管理员可移除包括自定义组在内的普通成员。撤销语音权限时清除该社区相应会话。群组不影响好友通话和私信。
+
+首次启动新版服务端时，数据库自动升级到版本 3，保留已有身份组和成员分配。已有自定义组不会自动获得编辑社区名称的权限。
 
 以下操作均需 owner 身份及 `server` 字段。使用 `save_group` 写入 `id`、`name` 和 `permissions`，创建时 id 为 0，返回保存后的 id。使用 `assign_group` 指定 `user` 与组 `id`，0 恢复默认。使用 `delete_group` 指定 `id`，原成员恢复普通成员权限。退出社区或被移出会清除组分配。隐藏邀请码无法撤销已知的旧码，如有需要请轮换。
 
@@ -94,7 +96,7 @@ docker load -i 4dm-server-linux-amd64.tar.gz
 docker run -d --name fourdm --init --restart unless-stopped \
   --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
   -v fourdm-data:/data -p 127.0.0.1:47830:47830 -p 127.0.0.1:8787:8787 \
-  localhost/4dm-server:1.0.2 --web 0.0.0.0:8787
+  localhost/4dm-server:1.0.3 --web 0.0.0.0:8787
 ```
 
 Compose 停服备份示例（在仓库根目录执行）。
@@ -190,15 +192,21 @@ print(rpc({"op": "hello"}))
 
 `server` 字段表示社区 ID。名称最多 48 个字符。创建社区后自动创建一个文字频道和一个语音频道。
 
+`hello.custom_invites` 为真时，`create_server` 和 `rotate_invite` 可传入字符串 `invite`。省略或去除首尾空白后为空时生成 32 位随机码。自定义码须匹配 `[A-Za-z0-9_-]{4,24}`，按小写保存和返回，加入时不区分大小写。同一服务端内，其他社区不能使用本社区正在使用或曾用过的短码。更换时提交当前码会报错，失败不影响原码。
+
+`hello.community_edits` 为真时支持 `edit_server` 和 `edit_channel`。`edit_server` 省略 `invite` 或留空时保留原码。填写新码还需轮换邀请码权限，名称和邀请码在同一事务中保存，任何一项失败都会回滚。
+
 | op | 其他请求字段 | 成功响应及权限 |
 |---|---|---|
 | servers | 无 | 本人已加入的社区列表，每项包含 id, name, role, invite, unread |
-| create_server | name | id, invite，创建者为 owner |
+| create_server | name, invite（可选） | id, invite，创建者为 owner |
+| edit_server | server, name, invite（可选） | 仅改名返回 ok，同时换码返回 invite，需编辑社区名称权限 |
 | join_server | invite | id，重复加入保持原身份 |
 | leave_server | server | 成功，owner 不可退出 |
-| rotate_invite | server | invite，旧码失效，需轮换邀请码权限 |
+| rotate_invite | server, invite（可选） | invite，旧码失效，需轮换邀请码权限 |
 | channels | server | 频道列表，每项包含 id, name, kind, unread，正在通话的语音频道还会返回 participants 用户 ID 数组，需社区成员 |
 | create_channel | server, name, kind | id，kind 为 text 或 voice，需管理频道权限 |
+| edit_channel | server, channel, name | ok，仅改名，保留频道类型和历史，需管理频道权限 |
 | delete_channel | server, channel | 成功，删除频道及所属消息、附件和信令，需管理频道权限 |
 | members | server | 成员列表，每项包含 id, name, role，需社区成员 |
 | set_role | server, user, role | 成功，限 owner 将其他成员设为 admin 或 member |

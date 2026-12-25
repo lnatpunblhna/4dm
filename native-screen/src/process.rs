@@ -1,13 +1,17 @@
 use std::{
     env, io,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+};
+#[cfg(windows)]
+use std::{
     os::windows::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
     ptr::null,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::JobObjects::*;
 
 static RESOLVER: std::sync::OnceLock<fn() -> Option<PathBuf>> = std::sync::OnceLock::new();
@@ -28,6 +32,7 @@ pub fn binary() -> Option<PathBuf> {
     {
         return (p.is_absolute() && p.is_file()).then_some(p);
     }
+    #[cfg(windows)]
     if let Some(dir) = env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_owned))
@@ -41,14 +46,21 @@ pub fn binary() -> Option<PathBuf> {
     }
     env::split_paths(&env::var_os("PATH")?)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("ffmpeg.exe"))
+        .map(|dir| {
+            dir.join(if cfg!(windows) {
+                "ffmpeg.exe"
+            } else {
+                "ffmpeg"
+            })
+        })
         .find(|path| path.is_file())
 }
 
 pub fn command(exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
-    cmd.creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .stdin(Stdio::null())
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd.stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
         .args([
@@ -66,10 +78,16 @@ pub fn command(exe: &Path) -> Command {
 /// an abandoned screen capture process running behind the client.
 pub struct Process {
     pub child: Child,
+    #[cfg(windows)]
     _job: OwnedHandle,
 }
 impl Process {
     pub fn start(cmd: &mut Command) -> io::Result<Self> {
+        #[cfg(unix)]
+        return Ok(Self {
+            child: cmd.spawn()?,
+        });
+        #[cfg(windows)]
         // SAFETY: this unnamed job is exclusively owned by this Process. Both
         // Win32 calls borrow live handles and the stack-allocated limit struct.
         unsafe {
@@ -103,6 +121,8 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        #[cfg(unix)]
+        let _ = self.child.wait();
         // No blocking wait on the audio/RTC loop. Windows releases the process
         // object once its last handle is dropped.
     }

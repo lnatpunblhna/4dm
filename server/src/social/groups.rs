@@ -12,8 +12,9 @@ pub mod permissions {
     pub const CHANNELS: i64 = 128;
     pub const ROTATE: i64 = 256;
     pub const KICK: i64 = 512;
+    pub const EDIT_SERVER: i64 = 1024;
     pub const MEMBER: i64 = SEND | UPLOAD | REACT | VOICE | INVITE;
-    pub const ALL: i64 = 1023;
+    pub const ALL: i64 = 2047;
 }
 
 pub(super) fn allow(mask: i64, bit: i64) -> Result<()> {

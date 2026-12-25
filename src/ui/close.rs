@@ -6,6 +6,20 @@ use component::{
 };
 use settings::CloseAction::{self, Ask, Exit, Tray};
 
+#[cfg(target_os = "macos")]
+const MINIMIZE: &str = "最小化到程序坞";
+#[cfg(windows)]
+const MINIMIZE: &str = "最小化到系统托盘";
+
+fn minimize(win: &Window) -> bool {
+    #[cfg(windows)]
+    return tray::hide(win);
+    #[cfg(target_os = "macos")]
+    {
+        win.minimize_window();
+        true
+    }
+}
 const TRAY_ERROR: &str = "无法创建系统托盘图标，窗口已保留。请重试或直接退出。";
 const SAVE_ERROR: &str = "无法保存关闭设置，请检查配置目录的写入权限。";
 
@@ -37,7 +51,7 @@ pub(crate) fn install(win: &Window, cx: &mut App) -> Entity<CloseSettings> {
         }
         let error = match prefs.read(cx).action {
             Exit => return true,
-            Tray if tray::hide(win) => return false,
+            Tray if minimize(win) => return false,
             Tray => Some(TRAY_ERROR),
             Ask => None,
         };
@@ -51,7 +65,7 @@ pub(crate) fn install(win: &Window, cx: &mut App) -> Entity<CloseSettings> {
                 .centered()
                 .bg(rgb(PANEL))
                 .border_0()
-                .font_family("Microsoft YaHei UI")
+                .font_family(crate::UI_FONT)
                 .overlay_closable(false)
                 .w(px(482.))
                 .title("关闭 4dm")
@@ -76,7 +90,7 @@ pub(super) fn settings_button(settings: &Entity<CloseSettings>) -> Stateful<Div>
                     .centered()
                     .bg(rgb(BG))
                     .border_0()
-                    .font_family("Microsoft YaHei UI")
+                    .font_family(crate::UI_FONT)
                     .w(px(486.))
                     .title("设置")
                     .child(bold("窗口行为", 15., LIGHT).mb(px(10.)))
@@ -89,12 +103,8 @@ impl Render for CloseSettings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut options = col().gap(px(10.));
         for (action, label, description) in [
-            (Ask, "每次询问", "关闭时选择最小化到系统托盘或直接退出。"),
-            (
-                Tray,
-                "最小化到系统托盘",
-                "通话和屏幕共享继续运行。点击托盘图标恢复，右键可退出。",
-            ),
+            (Ask, "每次询问", "关闭时选择最小化或直接退出。"),
+            (Tray, MINIMIZE, "通话和屏幕共享继续运行。点击应用图标恢复。"),
             (Exit, "直接退出", "结束通话和屏幕共享，退出 4dm。"),
         ] {
             let active = self.action == action;
@@ -137,7 +147,7 @@ impl ClosePrompt {
             return;
         }
         match action {
-            Tray if tray::hide(win) => win.close_dialog(cx),
+            Tray if minimize(win) => win.close_dialog(cx),
             Tray => {
                 self.error = Some(TRAY_ERROR);
                 cx.notify();
@@ -173,7 +183,7 @@ impl Render for ClosePrompt {
         col()
             .gap(px(16.))
             .child(text(
-                "最小化到托盘后，通话、麦克风和屏幕共享会继续运行。点击右下角的 4dm 图标可恢复窗口，右键可退出。",
+                if cfg!(target_os = "macos") {"最小化后，通话、麦克风和屏幕共享会继续运行。点击程序坞图标恢复窗口。"} else {"最小化到托盘后，通话、麦克风和屏幕共享会继续运行。点击右下角的 4dm 图标可恢复窗口，右键可退出。"},
                 14.,
                 LIGHT,
             ))
@@ -202,7 +212,7 @@ impl Render for ClosePrompt {
                             .on_click(cx.listener(|s, _, win, cx| s.choose(Exit, win, cx))),
                     )
                     .child(
-                        prompt_button("hide-to-tray", "最小化到系统托盘", PRIMARY, cx)
+                        prompt_button("hide-to-tray", MINIMIZE, PRIMARY, cx)
                             .on_click(cx.listener(|s, _, win, cx| s.choose(Tray, win, cx))),
                     ),
             )

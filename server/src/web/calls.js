@@ -320,5 +320,13 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
       ),
     );
   }
-  return { join, leave, incoming };
+  function syncChannelName(channels) {
+    if (!current?.target.channel) return;
+    const channel = channels.find((c) => c.id === current.target.channel);
+    if (channel && channel.name !== current.name) {
+      current.name = channel.name;
+      controls(current);
+    }
+  }
+  return { join, leave, incoming, syncChannelName };
 }

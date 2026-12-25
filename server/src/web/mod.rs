@@ -278,13 +278,13 @@ impl Web {
                 }
                 "hello" => None,
                 "logout" | "logout_others" | "servers" | "channels" | "members"
-                | "create_server" | "join_server" | "create_channel" | "add_friend"
-                | "accept_friend" | "remove_friend" | "friends" | "avatars" | "messages"
-                | "inbox" | "send" | "download" | "edit_message" | "delete_message"
-                | "mark_read" | "set_pin" | "set_bookmark" | "save_group" | "assign_group"
-                | "delete_group" | "set_avatar" | "rotate_invite" | "kick" | "set_role"
-                | "leave_server" | "delete_channel" | "web_decline" | "set_reaction"
-                | "web_join" | "web_signal" | "web_poll" | "web_leave" => {
+                | "create_server" | "edit_server" | "join_server" | "create_channel"
+                | "edit_channel" | "add_friend" | "accept_friend" | "remove_friend" | "friends"
+                | "avatars" | "messages" | "inbox" | "send" | "download" | "edit_message"
+                | "delete_message" | "mark_read" | "set_pin" | "set_bookmark" | "save_group"
+                | "assign_group" | "delete_group" | "set_avatar" | "rotate_invite" | "kick"
+                | "set_role" | "leave_server" | "delete_channel" | "web_decline"
+                | "set_reaction" | "web_join" | "web_signal" | "web_poll" | "web_leave" => {
                     let Some(token) = token else {
                         return reject(S::UNAUTHORIZED);
                     };

@@ -32,13 +32,13 @@ impl Desk {
                 n,
                 st(self.data.channel(), "name"),
                 id(&self.user),
-                self.audio.prefs.clone(),
+                (self.audio.prefs.clone(), self.audio.voice.clone()),
                 self.data.channel()["incoming_call"]
                     .as_str()
                     .map(str::to_owned),
             ) {
                 Ok(c) => {
-                    self.audio.peers.clear();
+                    self.keys.reset();
                     self.call = Some(c);
                     self.update_overlay();
                     self.show_chat = w.viewport_size().width > px(1180.);
@@ -88,7 +88,11 @@ impl Desk {
                             if mic { "mic" } else { "mic-off" },
                             if mic { "静音" } else { "打开麦克风" },
                         )
-                        .on_click(cx.listener(move |s, _, _, _| s.command(Command::Mic(!mic)))),
+                        .on_click(
+                            cx.listener(move |s, _, _, _| {
+                                s.call_key(crate::keys::Action::Mic, true)
+                            }),
+                        ),
                     )
                     .child(
                         button("hangup")
@@ -152,11 +156,15 @@ impl Desk {
         let sys = self.system_audio;
         col()
             .gap(px(15.))
-            .child(quality)
-            .child(text("H.264 目标码率  ·  每位观看者", 13., LIGHT))
-            .child(rates)
+            .when(cfg!(windows), |r| {
+                r.child(quality)
+                    .child(text("H.264 目标码率  ·  每位观看者", 13., LIGHT))
+                    .child(rates)
+            })
             .child(text(
-                if self.call.as_ref().is_some_and(|c| c.live.supports_h264()) {
+                if cfg!(target_os = "macos") {
+                    "共享主屏幕，包括通知。最高 720p / 10 FPS，不含系统声音。"
+                } else if self.call.as_ref().is_some_and(|c| c.live.supports_h264()) {
                     "优先使用显卡编码。实际帧率取决于设备和网络。"
                 } else {
                     "有设备不支持 H.264，将使用兼容模式（最高 720p / 10 FPS）。"
@@ -164,7 +172,7 @@ impl Desk {
                 13.,
                 SOFT,
             ))
-            .when(!changing, |r| {
+            .when(!changing && cfg!(windows), |r| {
                 r.child(
                     button("sysaudio")
                         .h(px(38.))
@@ -495,6 +503,8 @@ impl Desk {
             .flex_shrink_0()
             .gap(px(10.));
         if live.ready {
+            let mic_key = self.keys.bindings.label(crate::keys::Action::Mic);
+            let deaf_key = self.keys.bindings.label(crate::keys::Action::Deaf);
             actions = actions
                 .child(
                     button("mic")
@@ -507,14 +517,13 @@ impl Desk {
                             if mic { WHITE } else { RED },
                         ))
                         .tooltip(move |w, c| {
-                            component::tooltip::Tooltip::new(if mic {
-                                "静音  Ctrl+Shift+M"
-                            } else {
-                                "开启麦克风  Ctrl+Shift+M"
-                            })
-                            .build(w, c)
+                            let action = if mic { "静音" } else { "开启麦克风" };
+                            component::tooltip::Tooltip::new(format!("{action}  {mic_key}"))
+                                .build(w, c)
                         })
-                        .on_click(cx.listener(move |s, _, _, _| s.command(Command::Mic(!mic)))),
+                        .on_click(cx.listener(move |s, _, _, _| {
+                            s.call_key(crate::keys::Action::Mic, true)
+                        })),
                 )
                 .child(
                     button("listen")
@@ -527,14 +536,17 @@ impl Desk {
                             if deaf { RED } else { WHITE },
                         ))
                         .tooltip(move |w, c| {
-                            component::tooltip::Tooltip::new(if deaf {
-                                "恢复声音  Ctrl+Shift+D"
+                            let action = if deaf {
+                                "恢复声音"
                             } else {
-                                "关闭接收声音  Ctrl+Shift+D"
-                            })
-                            .build(w, c)
+                                "关闭接收声音"
+                            };
+                            component::tooltip::Tooltip::new(format!("{action}  {deaf_key}"))
+                                .build(w, c)
                         })
-                        .on_click(cx.listener(move |s, _, _, _| s.command(Command::Deaf(!deaf)))),
+                        .on_click(cx.listener(move |s, _, _, _| {
+                            s.call_key(crate::keys::Action::Deaf, true)
+                        })),
                 )
                 .child(
                     solid(
@@ -565,7 +577,7 @@ impl Desk {
                         }
                     })),
                 )
-                .when(share, |r| {
+                .when(share && cfg!(windows), |r| {
                     r.child(
                         tool("live-quality", "screen-share", "调整共享画质")
                             .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Sharing, w, cx))),

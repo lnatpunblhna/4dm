@@ -704,6 +704,7 @@ impl ClassicRoom {
                 "朋友连接到同一台服务器后，在大厅粘贴邀请码即可加入。仅与信任的人分享邀请码。",
                 "复制邀请码",
             ),
+            #[cfg(windows)]
             Popup::Share if !ffmpeg::ready() => (
                 "屏幕共享设置",
                 "共享前需要安装 FFmpeg 9.1。下载并校验后，请再次确认共享。",
@@ -768,6 +769,7 @@ impl ClassicRoom {
                 r.child(text(description, 14., LIGHT))
             });
         match p {
+            #[cfg(windows)]
             Popup::Share if !ffmpeg::ready() => {
                 card = card
                     .when_some(self.component.error.clone(), |c, e| {
@@ -863,9 +865,13 @@ impl ClassicRoom {
                             }
                             Popup::Mic => s.toggle_mic(),
                             Popup::Share => {
+                                #[cfg(windows)]
                                 if !ffmpeg::ready() {
                                     s.popup = Some(Popup::Share);
-                                } else if s.frame.is_some() && s.room.is_some() {
+                                    cx.notify();
+                                    return;
+                                }
+                                if s.frame.is_some() && s.room.is_some() {
                                     s.note("已有成员在共享屏幕，请等对方结束共享");
                                 } else {
                                     s.clear_frame(win);
@@ -922,7 +928,7 @@ impl Render for ClassicRoom {
             .size_full()
             .bg(rgb(BG))
             .text_color(rgb(WHITE))
-            .font_family("Microsoft YaHei UI")
+            .font_family(crate::UI_FONT)
             .child(
                 TitleBar::new().bg(rgb(0x141619)).border_0().child(
                     row()

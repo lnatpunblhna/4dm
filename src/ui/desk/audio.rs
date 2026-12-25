@@ -1,13 +1,12 @@
 use super::*;
 use fourdm_audio::NoiseMode;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use std::collections::BTreeMap;
 
 pub(super) struct Panel {
     pub prefs: settings::Sound,
     pub sliders: [Entity<SliderState>; 4],
     pub studio: studio::Studio,
-    pub peers: BTreeMap<Id, u16>,
+    pub voice: settings::Voice,
     devices: fourdm_audio::Devices,
     scanning: bool,
     scanned: Option<Instant>,
@@ -39,7 +38,14 @@ impl Panel {
                         s.persist_audio();
                     }
                 } else if let Some(Dialog::Volume(peer)) = s.modal {
-                    s.audio.peers.insert(peer, v);
+                    if v == 100 {
+                        s.audio.voice.peers.remove(&peer);
+                    } else {
+                        s.audio.voice.peers.insert(peer, v);
+                    }
+                    if matches!(event, SliderEvent::Release(_)) {
+                        s.persist_voice();
+                    }
                     s.command(Command::PeerVolume(peer, v));
                 }
                 cx.notify();
@@ -52,7 +58,7 @@ impl Panel {
             prefs,
             sliders,
             devices: Default::default(),
-            peers: Default::default(),
+            voice: Default::default(),
             scanning: false,
             scanned: None,
         }
@@ -72,6 +78,16 @@ impl Desk {
     pub(super) fn apply_audio(&self) {
         if let Some(call) = &self.call {
             call.send(Command::Configure(self.audio.prefs.clone()));
+        }
+    }
+    pub(super) fn persist_voice(&mut self) {
+        if self
+            .audio
+            .voice
+            .save(&self.client.addr, id(&self.user))
+            .is_err()
+        {
+            self.notify("无法保存通话设置，请检查配置目录的写入权限");
         }
     }
     pub(super) fn persist_audio(&mut self) {
@@ -142,7 +158,7 @@ impl Desk {
             )
             .child(self.slider(3, "接收音量", cx))
             .child(text(
-                "只调整本次通话中你听到的该成员语音和共享声音。",
+                "只影响你听到的语音和共享声音。下次通话自动沿用。",
                 13.,
                 SOFT,
             ))
@@ -150,7 +166,8 @@ impl Desk {
                 chip("peer-reset", "refresh-cw", "恢复 100%").on_click(cx.listener(
                     move |s, _, w, cx| {
                         s.audio.sliders[3].update(cx, |v, cx| v.set_value(100., w, cx));
-                        s.audio.peers.remove(&id);
+                        s.audio.voice.peers.remove(&id);
+                        s.persist_voice();
                         s.command(Command::PeerVolume(id, 100));
                         cx.notify();
                     },
@@ -438,8 +455,37 @@ impl Desk {
             )
             .child(
                 row()
-                    .mt(px(0.))
-                    .child(text("设置自动保存  ·  Opus 48 kHz", 13., SOFT))
+                    .gap(px(10.))
+                    .when(self.call.is_none(), |r| {
+                        let mic = self.audio.voice.mic;
+                        r.child(
+                            chip(
+                                "join-mic",
+                                if mic { "mic" } else { "mic-off" },
+                                if mic {
+                                    "下次加入 · 开麦"
+                                } else {
+                                    "下次加入 · 关麦"
+                                },
+                            )
+                            .when(mic, |b| b.bg(rgb(0x204236)))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                if s.call.is_none() {
+                                    s.audio.voice.mic ^= true;
+                                    s.persist_voice();
+                                    cx.notify();
+                                }
+                            })),
+                        )
+                    })
+                    .child(
+                        chip("audio-hotkeys", "keyboard", "通话快捷键").on_click(
+                            cx.listener(|s, _, w, cx| s.preferences(Section::Keys, w, cx)),
+                        ),
+                    )
+                    .when(!compact, |r| {
+                        r.child(text("自动保存  ·  Opus 48 kHz", 12., SOFT))
+                    })
                     .child(fill())
                     .child(
                         chip("default-audio", "refresh-cw", "恢复默认").on_click(cx.listener(
@@ -457,6 +503,11 @@ impl Desk {
                                 };
                                 for slider in &s.audio.sliders[..3] {
                                     slider.update(cx, |v, cx| v.set_value(100., w, cx));
+                                }
+                                if s.call.is_none() {
+                                    s.audio.voice.mic = false;
+                                    s.audio.voice.deaf = false;
+                                    s.persist_voice();
                                 }
                                 s.apply_audio();
                                 s.persist_audio();

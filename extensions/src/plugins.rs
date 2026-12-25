@@ -32,6 +32,10 @@ pub struct Plugins {
 impl Plugins {
     /// Load local user manifests. If validation fails, no partial plugin set is installed.
     pub fn load() -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        let base = std::path::PathBuf::from(env::var_os("HOME").ok_or("无法读取用户目录")?)
+            .join("Library/Application Support");
+        #[cfg(not(target_os = "macos"))]
         let base = env::var_os("APPDATA").ok_or("无法读取 APPDATA")?;
         let current = Path::new(&base).join("4dm/plugins");
         if current.try_exists().map_err(|e| e.to_string())? {

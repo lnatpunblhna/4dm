@@ -29,6 +29,11 @@ pub fn connection_address(input: &str) -> String {
 }
 
 fn profile() -> io::Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    return env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Library/Application Support"))
+        .ok_or(io::ErrorKind::NotFound.into());
+    #[cfg(not(target_os = "macos"))]
     env::var_os("APPDATA")
         .map(PathBuf::from)
         .ok_or(io::ErrorKind::NotFound.into())
@@ -116,7 +121,60 @@ pub fn save(addr: &str) -> io::Result<()> {
     save_at(&profile()?.join("4dm/server.txt"), addr)
 }
 
-// Never restore microphone or loopback capture on launch.
+// The endpoint and signed-in user together identify the peer ID namespace.
+// Only explicit preferences belong here. Temporary key holds and loopback never persist.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Voice {
+    pub mic: bool,
+    pub deaf: bool,
+    pub peers: std::collections::BTreeMap<i64, u16>,
+}
+impl Voice {
+    fn path(root: &Path, addr: &str, user: i64) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let server = Sha256::digest(addr.as_bytes());
+        root.join(format!("4dm/voice/{server:x}/{user}.json"))
+    }
+    fn load_at(path: &Path) -> Self {
+        let mut v: Self = fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        v.peers.retain(|&id, level| {
+            *level = (*level).min(200);
+            id > 0 && *level != 100
+        });
+        v
+    }
+    pub fn load(addr: &str, user: i64) -> Self {
+        profile()
+            .map(|root| Self::load_at(&Self::path(&root, addr, user)))
+            .unwrap_or_default()
+    }
+    pub fn save(&self, addr: &str, user: i64) -> io::Result<()> {
+        save_at(
+            &Self::path(&profile()?, addr, user),
+            &serde_json::to_string_pretty(self)?,
+        )
+    }
+}
+
+pub fn load_keys() -> crate::keys::Bindings {
+    profile()
+        .and_then(|root| read_setting(&root, "keys.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(crate::keys::Bindings::valid)
+        .unwrap_or_default()
+}
+pub fn save_keys(keys: &crate::keys::Bindings) -> io::Result<()> {
+    save_at(
+        &profile()?.join("4dm/keys.json"),
+        &serde_json::to_string_pretty(keys)?,
+    )
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Sound {
@@ -186,6 +244,29 @@ impl Sound {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn call_preferences_are_scoped_and_bounded() {
+        let root = tempfile::tempdir().unwrap();
+        let path = |server, user| Voice::path(root.path(), server, user);
+        let p = path("tls://one:47830", 2);
+        assert_eq!(Voice::load_at(&p), Voice::default());
+        save_at(
+            &p,
+            r#"{"mic":true,"deaf":true,"peers":{"7":0,"8":230,"9":100,"-2":1}}"#,
+        )
+        .unwrap();
+        let v = Voice::load_at(&p);
+        assert!(v.mic && v.deaf);
+        assert_eq!(v.peers, [(7, 0), (8, 200)].into());
+        assert_eq!(Voice::load_at(&path("two:47830", 2)), Voice::default());
+        assert_eq!(
+            Voice::load_at(&path("tls://one:47830", 3)),
+            Voice::default()
+        );
+        save_at(&p, "broken").unwrap();
+        assert_eq!(Voice::load_at(&p), Voice::default());
+    }
+
     #[test]
     fn close_action_defaults_to_asking_and_can_be_reset() {
         let dir = tempfile::tempdir().unwrap();

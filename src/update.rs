@@ -13,6 +13,13 @@ use std::{
 
 const API: &str = "https://api.github.com/repos/lnatpunblhna/4dm/releases/latest";
 const RELEASES: &str = "https://github.com/lnatpunblhna/4dm/releases/download";
+#[cfg(target_os = "macos")]
+const SETUP: &str = if cfg!(target_arch = "aarch64") {
+    "4dm-macOS-arm64.dmg"
+} else {
+    "4dm-macOS-x64.dmg"
+};
+#[cfg(windows)]
 const SETUP: &str = match crate::settings::FIXED_SETUP {
     Some(name) => name,
     None => "4dm-Setup-x64.exe",
@@ -45,7 +52,7 @@ impl Release {
                 a.iter()
                     .find(|i| i["name"] == SETUP && i["state"] == "uploaded")
             })
-            .ok_or("新版尚未上传 Windows 安装包")?;
+            .ok_or("新版尚未上传当前平台的安装包")?;
         let size = asset["size"]
             .as_u64()
             .filter(|n| (1..=MAX_SIZE).contains(n))
@@ -128,21 +135,24 @@ pub fn check() -> Result<Option<Release>> {
     Release::parse(&data, &current())
 }
 fn local() -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    return env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Library/Caches"))
+        .ok_or_else(|| "无法定位用户目录".into());
+    #[cfg(windows)]
     env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .ok_or_else(|| "无法定位用户目录".into())
 }
 pub fn installed() -> bool {
-    let (Ok(dir), Ok(exe)) = (local(), env::current_exe()) else {
-        return false;
-    };
-    exe == dir.join("Programs/4dm/4dm.exe") && dir.join("Programs/4dm/Uninstall.exe").is_file()
+    env::current_exe()
+        .is_ok_and(|exe| exe.ends_with("4dm.exe") && exe.with_file_name("Uninstall.exe").is_file())
 }
 fn directory() -> Result<PathBuf> {
     Ok(local()?.join("4dm/updates"))
 }
 fn path(release: &Release) -> Result<PathBuf> {
-    Ok(directory()?.join(format!("4dm-{}.exe", release.version)))
+    Ok(directory()?.join(format!("{}-{SETUP}", release.version)))
 }
 fn verified(release: &Release, file: &Path) -> bool {
     fs::File::open(file).is_ok_and(|input| release.verify(input, std::io::sink()).is_ok())
@@ -169,19 +179,30 @@ pub fn launch(release: &Release) -> Result<()> {
     if !verified(release, &file) {
         return Err("安装包已变化，请重新检查更新".into());
     }
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut open = std::process::Command::new("/usr/bin/open");
+        open.arg(&file);
+        open
+    };
+    #[cfg(windows)]
     let mut cmd = std::process::Command::new(&file);
     cmd.current_dir(directory()?);
+    #[cfg(windows)]
     if installed() {
-        cmd.args(["/S", "/UPDATE"]);
+        use std::os::windows::process::CommandExt;
+        let exe = env::current_exe().map_err(|_| "无法定位安装目录")?;
+        let dir = exe.parent().ok_or("无法定位安装目录")?;
+        // NSIS requires /D= last, without quotes even for paths containing spaces.
+        cmd.args(["/S", "/UPDATE"])
+            .raw_arg("/D=".to_owned() + &dir.to_string_lossy());
     }
     cmd.spawn().map_err(|_| "启动安装程序失败")?;
     Ok(())
 }
 pub fn cleanup() {
-    if installed()
-        && let Ok(dir) = directory()
-    {
-        let _ = fs::remove_file(dir.join(format!("4dm-{}.exe", current())));
+    if let Ok(dir) = directory() {
+        let _ = fs::remove_file(dir.join(format!("{}-{SETUP}", current())));
     }
 }
 

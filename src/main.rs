@@ -1,11 +1,14 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 mod call;
 mod client;
+#[cfg(windows)]
 mod ffmpeg;
+mod keys;
 mod media;
 mod room;
 mod session;
 mod settings;
+#[cfg(windows)]
 mod tray;
 mod ui;
 mod update;
@@ -88,6 +91,7 @@ struct ClassicRoom {
     started: Instant,
     seconds: u64,
     popup: Option<Popup>,
+    #[cfg(windows)]
     component: ffmpeg::Download,
     chat: bool,
     expanded: bool,
@@ -190,6 +194,7 @@ impl ClassicRoom {
             started: Instant::now(),
             seconds: 0,
             popup: None,
+            #[cfg(windows)]
             component: Default::default(),
             chat: true,
             expanded: false,
@@ -394,6 +399,7 @@ impl ClassicRoom {
         }
     }
     fn tick(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
         if self.component.progress.is_some() && self.popup == Some(Popup::Share) {
             cx.notify();
         }
@@ -582,7 +588,15 @@ impl ClassicRoom {
     }
 }
 
+#[cfg(windows)]
+const UI_FONT: &str = "Microsoft YaHei UI";
+#[cfg(target_os = "macos")]
+const UI_FONT: &str = "PingFang SC";
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    fourdm_screen::set_binary_resolver(|| None);
+    #[cfg(windows)]
     ffmpeg::init();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)

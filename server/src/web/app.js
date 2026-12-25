@@ -244,6 +244,7 @@ const settings = community({
   close,
   notice,
   refreshNav,
+  openServer,
   personAction,
   reset,
 });
@@ -431,7 +432,8 @@ async function loadAvatars(users) {
   }
 }
 function invite() {
-  const code = server().invite,
+  const s = server(),
+    code = s.invite,
     link = location.origin + "/#join=" + code;
   const copy = (label, value) =>
     textBtn(
@@ -448,12 +450,13 @@ function invite() {
       "primary",
     );
   modal(
-    "邀请好友加入 " + server().name,
+    "邀请好友加入 " + s.name,
     el("p", "", "邀请码"),
     el("code", "", code),
     copy("复制邀请码", code),
     copy("复制网页邀请链接", link),
     el("p", "", "链接使用当前网站地址。本机地址只适用于这台设备。"),
+    ...(s.permissions & 256 ? [textBtn("更换邀请码", () => settings.editForm("rotate_invite", s))] : []),
   );
 }
 function join(code = "") {
@@ -471,12 +474,7 @@ function join(code = "") {
 function addServer() {
   modal(
     "添加社区",
-    row("创建社区", "add", () =>
-      promptForm("创建社区", "社区名称", async (name) => {
-        const { id } = await api("create_server", { name });
-        await openServer(id);
-      }),
-    ),
+    row("创建社区", "add", () => settings.editForm("create_server")),
     row("加入社区", "people", () => join()),
   );
 }
@@ -588,6 +586,7 @@ function drawNav() {
   $("home").classList.toggle("selected", !serverId);
   $("sideTitle").textContent = server()?.name || "4dm 社区";
   $("manage").hidden = !server();
+  $("editChannel").hidden = !room?.kind || !(server()?.permissions & 128);
   $("invite").hidden = !server()?.invite;
   $("myName").textContent = me.name;
   $("myAvatar").replaceChildren(avatar(me, true));
@@ -645,6 +644,7 @@ function installNav({ id, s, f, c, m }) {
   servers = s.items;
   friends = f.items;
   channels = c.items || [];
+  call.syncChannelName(channels);
   members = m.items || [];
   groups = m.groups || [];
   serverId = id;
@@ -657,6 +657,13 @@ async function refreshNav() {
   if (seq !== navVersion) return;
   const previousRights = server()?.permissions;
   installNav(next);
+  const active = room?.kind && channels.find((c) => c.id === room.id);
+  if (active && active.name !== room.name) {
+    room.name = active.name;
+    $("title").querySelector("span").textContent = active.name;
+    const intro = feed.querySelector(".intro h2 span");
+    if (intro) intro.textContent = active.name;
+  }
   if (
     room &&
     !(room.kind ? channels : friends.filter((x) => x.status === "friend")).some((x) => x.id === room.id)
@@ -1419,6 +1426,7 @@ wire("menu", "menu", () => drawer(true));
 wire("search", "search", search, "搜索　Ctrl K");
 wire("invite", "invite", invite);
 wire("manage", "shield", () => settings.manage(server(), groups, channels));
+wire("editChannel", "edit", () => settings.editForm("edit_channel", server(), room));
 $("myAvatar").onclick = () => settings.avatar(me, info.account_controls);
 wire("people", "people", () =>
   matchMedia("(max-width:1050px)").matches
@@ -1452,7 +1460,7 @@ $("home").onclick = () => {
 };
 $("shade").onclick = () => drawer(false);
 function pendingInvite() {
-  const match = location.hash.match(/^#join=([a-f0-9]{32})$/);
+  const match = location.hash.match(/^#join=([a-f0-9]{32}|[a-z0-9_-]{4,24})$/i);
   if (match && me) join(match[1]);
 }
 window.addEventListener("hashchange", pendingInvite);

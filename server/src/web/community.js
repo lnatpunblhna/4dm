@@ -1,6 +1,8 @@
 // All operations run against the community captured when the dialog opened.
 // Server-side role checks remain authoritative if membership changes mid-edit.
-export function community({ el, row, action, textBtn, api, modal, close, notice, refreshNav, personAction, reset }) {
+export function community({
+  el, row, action, textBtn, api, modal, close, notice, refreshNav, openServer, personAction, reset,
+}) {
   const permissions = [
     "发言和编辑",
     "上传附件",
@@ -10,8 +12,9 @@ export function community({ el, row, action, textBtn, api, modal, close, notice,
     "置顶消息",
     "删除他人消息",
     "管理频道",
-    "轮换邀请码",
+    "更换邀请码",
     "移出普通成员",
+    "编辑社区名称",
   ];
   async function apply(op, params) {
     await api(op, params);
@@ -37,6 +40,80 @@ export function community({ el, row, action, textBtn, api, modal, close, notice,
         "danger",
       ),
     );
+  }
+  function editForm(op, s, channel) {
+    const title = {
+      create_server: "创建社区",
+      edit_server: "编辑社区",
+      rotate_invite: "更换邀请码",
+      edit_channel: "编辑频道",
+    }[op];
+    const creating = op === "create_server",
+      rotating = op === "rotate_invite",
+      name = el("input"),
+      code = el("input"),
+      submit = el("button", "primary", creating ? title : rotating ? "确认更换邀请码" : "保存修改"),
+      form = el("form");
+    if (rotating) {
+      form.append(el("p", "", "更换后，旧邀请码和网页邀请链接将立即失效。"));
+    } else {
+      name.placeholder = channel ? "频道名称" : "社区名称";
+      name.setAttribute("aria-label", name.placeholder);
+      name.value = channel?.name ?? s?.name ?? "";
+      name.required = true;
+      if (!creating) form.append(el("p", "", name.placeholder + " · 最长 48 字"));
+      form.append(name);
+    }
+    if (creating || rotating || (op === "edit_server" && (s.permissions & 256))) {
+      const keep = op === "edit_server";
+      if (keep) form.append(el("p", "", "当前邀请码：" + s.invite));
+      code.placeholder = keep ? "新邀请码（留空保留原码）" : "自定义邀请码（留空自动生成）";
+      code.setAttribute("aria-label", "自定义邀请码");
+      code.autocomplete = "off";
+      code.spellcheck = false;
+      form.append(
+        code,
+        el(
+          "p",
+          "",
+          "4–24 位，可用英文字母、数字、- 和 _，不区分大小写。" +
+            (keep ? "填写新码后，旧码和旧链接立即失效。" : "私密社区建议留空。"),
+        ),
+      );
+    }
+    form.append(submit);
+    form.onsubmit = action(async (e) => {
+      e.preventDefault();
+      submit.disabled = true;
+      try {
+        const params = {};
+        if (s) params.server = s.id;
+        if (channel) params.channel = channel.id;
+        if (!rotating) params.name = name.value.trim();
+        if (code.value.trim()) params.invite = code.value.trim();
+        if (creating) {
+          const { id } = await api(op, params);
+          await openServer(id);
+          if (form.isConnected) close();
+        } else await apply(op, params);
+      } finally {
+        submit.disabled = false;
+      }
+    });
+    modal(title, form);
+    if (channel)
+      form.after(
+        textBtn(
+          "删除频道",
+          () =>
+            confirm("删除频道", "将永久删除「" + channel.name + "」中的消息及附件。", "delete_channel", {
+              server: s.id,
+              channel: channel.id,
+            }),
+          "danger",
+        ),
+      );
+    (rotating ? code : name).focus();
   }
   function edit(server, g = { id: 0, name: "", permissions: 31 }) {
     const name = el("input");
@@ -94,6 +171,8 @@ export function community({ el, row, action, textBtn, api, modal, close, notice,
   function manage(s, groups, channels) {
     const server = s.id,
       nodes = [];
+    if (s.permissions & 1024)
+      nodes.push(row("编辑社区", "edit", () => editForm("edit_server", s)));
     if (s.role === "owner") {
       nodes.push(
         el("div", "heading", "身份组"),
@@ -103,23 +182,14 @@ export function community({ el, row, action, textBtn, api, modal, close, notice,
       );
     }
     if (s.permissions & 256)
-      nodes.push(
-        row("更换邀请码", "invite", () =>
-          confirm("更换邀请码", "旧邀请码和网页邀请链接会立即失效。", "rotate_invite", { server }),
-        ),
-      );
+      nodes.push(row("更换邀请码", "invite", () => editForm("rotate_invite", s)));
     if (s.permissions & 128 && channels.length)
       nodes.push(
         row("管理频道", "hash", () =>
           modal(
-            "删除频道",
+            "管理频道",
             ...channels.map((c) =>
-              row(c.name, c.kind === "voice" ? "voice" : "hash", () =>
-                confirm("删除频道", "将永久删除「" + c.name + "」中的消息及附件。", "delete_channel", {
-                  server,
-                  channel: c.id,
-                }),
-              ),
+              row(c.name, c.kind === "voice" ? "voice" : "hash", () => editForm("edit_channel", s, c)),
             ),
           ),
         ),
@@ -271,5 +341,5 @@ export function community({ el, row, action, textBtn, api, modal, close, notice,
         : []),
     );
   }
-  return { manage, member, unfriend, avatar };
+  return { manage, editForm, member, unfriend, avatar };
 }

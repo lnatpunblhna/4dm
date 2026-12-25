@@ -19,6 +19,11 @@ CREATE TABLE IF NOT EXISTS servers (
     name TEXT NOT NULL,
     invite TEXT NOT NULL UNIQUE
 );
+-- A shared link must never start pointing at a different community.
+CREATE TABLE IF NOT EXISTS retired_invites (
+    invite TEXT PRIMARY KEY,
+    server INTEGER NOT NULL REFERENCES servers ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS memberships (
     server INTEGER NOT NULL REFERENCES servers ON DELETE CASCADE,
     user INTEGER NOT NULL REFERENCES users,
@@ -131,7 +136,7 @@ CREATE TABLE IF NOT EXISTS role_groups (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     server INTEGER NOT NULL REFERENCES servers ON DELETE CASCADE,
     name TEXT NOT NULL COLLATE NOCASE,
-    permissions INTEGER NOT NULL CHECK(permissions BETWEEN 0 AND 1023),
+    permissions INTEGER NOT NULL CHECK(permissions BETWEEN 0 AND 2047),
     UNIQUE(server,name),
     UNIQUE(server,id)
 );

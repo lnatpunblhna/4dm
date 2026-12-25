@@ -270,6 +270,145 @@ fn persistence_session_and_message_pagination() {
 }
 
 #[test]
+fn custom_community_invites() {
+    let s = Running::start(Path::new(":memory:"));
+    assert_eq!(
+        s.ok(&Value::Null, json!({"op":"hello"}))["custom_invites"],
+        true
+    );
+    let owner = s.register("创建者");
+    let guest = s.register("来客");
+    let create = |invite: Value| json!({"op":"create_server","name":"小队","invite":invite});
+    for bad in [
+        json!("abc"),
+        json!("two words"),
+        json!("foo#bar"),
+        json!("x".repeat(25)),
+        json!(1234),
+    ] {
+        s.deny(&owner, create(bad));
+    }
+    let group = s.ok(&owner, create(json!("  Go_7  ")));
+    assert_eq!(group["invite"], "go_7");
+    let rotate = |invite: &str| json!({"op":"rotate_invite","server":group["id"],"invite":invite});
+    let join = |invite: &str| json!({"op":"join_server","invite":invite});
+    s.deny(&guest, create(json!("GO_7")));
+    let other = s.ok(&guest, create(json!("abcd")));
+    s.deny(&owner, rotate("ABCD"));
+    s.deny(&owner, rotate("go_7"));
+    s.deny(&owner, rotate("bad/format"));
+    assert_eq!(s.ok(&guest, join(" Go_7 "))["id"], group["id"]);
+    s.deny(&guest, rotate("guest-123"));
+    let next = "new-12345678901234567890";
+    assert_eq!(s.ok(&owner, rotate(next))["invite"], next);
+    s.deny(&guest, join("go_7"));
+    s.deny(&guest, create(json!("go_7")));
+    s.deny(
+        &guest,
+        json!({"op":"rotate_invite","server":other["id"],"invite":"Go_7"}),
+    );
+    assert_eq!(s.ok(&guest, join(next))["id"], group["id"]);
+    let generated = s.ok(&owner, rotate("  "));
+    let code = generated["invite"].as_str().unwrap();
+    assert_eq!(code.len(), 32);
+    s.deny(&guest, join(next));
+    assert_eq!(s.ok(&guest, join(code))["id"], group["id"]);
+    s.ok(&owner, rotate("go_7"));
+    s.deny(&guest, join(code));
+    assert_eq!(s.ok(&guest, join("GO_7"))["id"], group["id"]);
+}
+
+#[test]
+fn community_edits_check_each_permission_and_keep_channel_history() {
+    use fourdm_server::social::permissions as p;
+    let db = Database::new();
+    let s = Running::start(&db.0);
+    let owner = s.register("社区所有者");
+    let guest = s.register("编辑者");
+    let group = s.ok(
+        &owner,
+        json!({"op":"create_server","name":"小队","invite":"team-a"}),
+    );
+    let server = &group["id"];
+    let other = s.ok(
+        &owner,
+        json!({"op":"create_server","name":"其他社区","invite":"team-b"}),
+    );
+    s.ok(&guest, json!({"op":"join_server","invite":"team-a"}));
+    let channels = json!({"op":"channels","server":server});
+    let initial = s.ok(&owner, channels.clone());
+    let text = &initial["items"][0]["id"];
+    let voice = &initial["items"][1]["id"];
+    let edit = |name: &str, invite: &str| json!({"op":"edit_server","server":server,"name":name,"invite":invite});
+    let rename = |channel: &Value, name: &str| json!({"op":"edit_channel","server":server,"channel":channel,"name":name});
+    let snapshot = |s: &Running| s.ok(&owner, json!({"op":"servers"}))["items"][0].clone();
+    s.deny(&guest, edit("无权修改", ""));
+    s.deny(&guest, rename(text, "无权修改"));
+    s.deny(&owner, edit(" ", ""));
+    s.deny(&owner, rename(text, &"长".repeat(49)));
+    s.ok(
+        &owner,
+        json!({"op":"send","channel":text,"text":"保留记录"}),
+    );
+    let save = |id: i64, permissions: i64| json!({"op":"save_group","server":server,"id":id,"name":"协管","permissions":permissions});
+    let gid = s.ok(&owner, save(0, p::CHANNELS))["id"].as_i64().unwrap();
+    s.ok(
+        &owner,
+        json!({"op":"assign_group","server":server,"user":guest["id"],"id":gid}),
+    );
+    drop(s);
+    // Simulate the old constraint and a populated group assignment during upgrade.
+    rusqlite::Connection::open(&db.0)
+        .unwrap()
+        .execute_batch(
+            "PRAGMA foreign_keys=OFF;
+         CREATE TABLE old_groups(id INTEGER PRIMARY KEY AUTOINCREMENT,server INTEGER NOT NULL,
+            name TEXT NOT NULL,permissions INTEGER NOT NULL CHECK(permissions BETWEEN 0 AND 1023),
+            UNIQUE(server,id),UNIQUE(server,name));
+         INSERT INTO old_groups SELECT * FROM role_groups;
+         DROP TABLE role_groups;
+         ALTER TABLE old_groups RENAME TO role_groups;
+         PRAGMA user_version=2;",
+        )
+        .unwrap();
+    let s = Running::start(&db.0);
+    s.deny(&guest, edit("越权", ""));
+    s.ok(&guest, rename(text, "新讨论区"));
+    s.ok(&guest, rename(voice, "新语音区"));
+    let updated = s.ok(&guest, channels);
+    assert_eq!(updated["items"][0]["name"], "新讨论区");
+    assert_eq!(updated["items"][1]["name"], "新语音区");
+    assert_eq!(updated["items"][1]["kind"], "voice");
+    assert_eq!(
+        s.ok(&owner, json!({"op":"messages","channel":text}))["items"][0]["text"],
+        "保留记录"
+    );
+    let foreign = s.ok(&owner, json!({"op":"channels","server":other["id"]}));
+    s.deny(&guest, rename(&foreign["items"][0]["id"], "越界"));
+    s.ok(&owner, save(gid, p::EDIT_SERVER));
+    s.deny(&guest, rename(text, "权限已收回"));
+    s.ok(&guest, edit("新名称", "  "));
+    s.deny(&guest, edit("越权换码", "oops"));
+    assert_eq!(snapshot(&s)["name"], "新名称");
+    assert_eq!(snapshot(&s)["invite"], "team-a");
+    assert!(s.ok(&guest, json!({"op":"servers"}))["items"][0]["invite"].is_null());
+    s.ok(&owner, save(gid, p::EDIT_SERVER | p::INVITE | p::ROTATE));
+    s.deny(&guest, edit("重码应回滚", "team-b"));
+    assert_eq!(snapshot(&s)["name"], "新名称");
+    s.ok(&guest, edit("新队伍", "team-c"));
+    s.deny(&guest, json!({"op":"join_server","invite":"team-a"}));
+    drop(s);
+    let s = Running::start(&db.0);
+    assert_eq!(snapshot(&s)["name"], "新队伍");
+    assert_eq!(snapshot(&s)["invite"], "team-c");
+    s.ok(
+        &owner,
+        json!({"op":"delete_group","server":server,"id":gid}),
+    );
+    s.deny(&guest, edit("已删组", ""));
+}
+
+#[test]
 fn community_roles_attachments_and_private_messages() {
     let server = Running::start(Path::new(":memory:"));
     let owner = server.register("所有者");

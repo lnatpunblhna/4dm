@@ -3,6 +3,7 @@ use cpal::{
     Stream,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+#[cfg(windows)]
 use std::ptr::null_mut;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -14,6 +15,7 @@ use std::{
     thread,
     time::Duration,
 };
+#[cfg(windows)]
 use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
 pub type Mixer = Arc<Mutex<BTreeMap<usize, VecDeque<f32>>>>;
@@ -118,6 +120,7 @@ pub fn push_audio(mixer: &Mixer, id: usize, data: &[u8]) {
 }
 
 // Keep all GDI handles on the capture thread. The DIB owns the pixel memory.
+#[cfg(windows)]
 fn desktop() -> Option<Vec<u8>> {
     unsafe {
         let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
@@ -175,7 +178,18 @@ impl Capture {
         let stop = Arc::new(AtomicBool::new(false));
         let done = stop.clone();
         thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            let mut screen = fourdm_screen::Capture::fallback().ok();
             while !done.load(Ordering::Acquire) {
+                #[cfg(target_os = "macos")]
+                let mut desktop = || loop {
+                    match screen.as_mut()?.poll() {
+                        Ok(Some(frame)) => return Some(frame),
+                        Err(_) => return None,
+                        Ok(None) if done.load(Ordering::Acquire) => return None,
+                        Ok(None) => thread::sleep(Duration::from_millis(10)),
+                    }
+                };
                 if tx.send(desktop()).is_err() {
                     break;
                 }

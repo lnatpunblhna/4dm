@@ -72,6 +72,43 @@ fn invite() -> String {
     Uuid::new_v4().simple().to_string()
 }
 
+fn community_invite(db: &Connection, q: &Value, server: Option<Id>) -> Result<String> {
+    let code = match q.get("invite") {
+        None => return Ok(invite()),
+        Some(Value::String(s)) => s.trim(),
+        _ => return Err(Client("邀请码必须是文本")),
+    };
+    if code.is_empty() {
+        return Ok(invite());
+    }
+    if !(4..=24).contains(&code.len())
+        || !code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(Client("邀请码需为 4–24 位，只能用英文字母、数字、- 和 _"));
+    }
+    let code = code.to_ascii_lowercase();
+    let active: Option<Id> = db
+        .query_row("SELECT id FROM servers WHERE invite=?", [&code], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if active.is_some() && active == server {
+        return Err(Client("新邀请码与当前邀请码相同"));
+    }
+    if active.is_some()
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM retired_invites WHERE invite=? AND server IS NOT ?)",
+            params![code, server],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Err(Client("该邀请码已被占用，请换一个"));
+    }
+    Ok(code)
+}
+
 fn password_field<'a>(q: &'a Value, key: &str) -> Result<&'a str> {
     let password = field(q, key)?;
     if !(8..=128).contains(&password.chars().count()) || password.trim().is_empty() {
@@ -108,12 +145,18 @@ pub struct Social {
 impl Social {
     pub fn open(path: &Path) -> io::Result<Self> {
         let db = Connection::open(path).map_err(io::Error::other)?;
-        db.execute_batch(include_str!("schema.sql"))
-            .map_err(io::Error::other)?;
-        // On first upgrade, do not badge the entire existing history as new.
         let version: i64 = db
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(io::Error::other)?;
+        let upgrade_groups = version < 3
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='role_groups')",
+                [],
+                |r| r.get::<_, bool>(0),
+            ).map_err(io::Error::other)?;
+        db.execute_batch(include_str!("schema.sql"))
+            .map_err(io::Error::other)?;
+        // On first upgrade, do not badge the entire existing history as new.
         if version < 2 {
             db.execute_batch(
                 "BEGIN IMMEDIATE;
@@ -127,6 +170,33 @@ impl Social {
                  COMMIT;",
             )
             .map_err(io::Error::other)?;
+        }
+        if upgrade_groups {
+            // Widen the permission check without cascading deletes to assigned_groups.
+            db.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 BEGIN IMMEDIATE;
+                 CREATE TABLE role_groups_v3 (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     server INTEGER NOT NULL REFERENCES servers ON DELETE CASCADE,
+                     name TEXT NOT NULL COLLATE NOCASE,
+                     permissions INTEGER NOT NULL CHECK(permissions BETWEEN 0 AND 2047),
+                     UNIQUE(server,name), UNIQUE(server,id)
+                 );
+                 INSERT INTO role_groups_v3 SELECT id,server,name,permissions FROM role_groups;
+                 UPDATE sqlite_sequence SET seq=max(seq,coalesce(
+                     (SELECT seq FROM sqlite_sequence WHERE name='role_groups'),0))
+                     WHERE name='role_groups_v3';
+                 DROP TABLE role_groups;
+                 ALTER TABLE role_groups_v3 RENAME TO role_groups;
+                 PRAGMA user_version=3;
+                 COMMIT;
+                 PRAGMA foreign_keys=ON;",
+            )
+            .map_err(io::Error::other)?;
+        } else if version < 3 {
+            db.pragma_update(None, "user_version", 3)
+                .map_err(io::Error::other)?;
         }
         Ok(Self {
             registration: true,
@@ -152,7 +222,7 @@ impl Social {
         if op == "hello" {
             return Ok(
                 json!({"version":env!("CARGO_PKG_VERSION"),"registration":self.registration,"message_tools":true,
-                "message_collections":true,"reactions":REACTIONS,"direct_calls":true,"profiles":true,"role_groups":true,"inbox":true,"threads":true,"send_receipts":true,"account_controls":true}),
+                "message_collections":true,"reactions":REACTIONS,"direct_calls":true,"profiles":true,"role_groups":true,"inbox":true,"threads":true,"send_receipts":true,"account_controls":true,"custom_invites":true,"community_edits":true}),
             );
         }
         if op == "register" && !self.registration {
@@ -444,7 +514,7 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
         }
         "create_server" => {
             let name = label(q, "name", 48)?;
-            let code = invite();
+            let code = community_invite(db, q, None)?;
             db.execute(
                 "INSERT INTO servers(name,invite) VALUES(?,?)",
                 [&name, &code],
@@ -455,7 +525,7 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
             return Ok(json!({"id":server,"invite":code}));
         }
         "join_server" => {
-            let code = field(q, "invite")?.trim();
+            let code = field(q, "invite")?.trim().to_ascii_lowercase();
             let server: Id = db
                 .query_row("SELECT id FROM servers WHERE invite=?", [code], |r| {
                     r.get(0)
@@ -578,6 +648,24 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
             }
             Ok(json!({"id":db.last_insert_rowid()}))
         }
+        "edit_channel" => {
+            allow(rights(db, server, me)?, perm::CHANNELS)?;
+            let channel = id(q, "channel")?;
+            let name = label(q, "name", 48)?;
+            match db.execute(
+                "UPDATE channels SET name=? WHERE server=? AND id=?",
+                params![name, server, channel],
+            ) {
+                Ok(0) => Err(Client("频道不存在")),
+                Ok(_) => Ok(json!({"ok":true})),
+                Err(e)
+                    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) =>
+                {
+                    Err(Client("同名频道已存在"))
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
         "delete_channel" => {
             allow(rights(db, server, me)?, perm::CHANNELS)?;
             if db.execute(
@@ -589,9 +677,26 @@ fn community(db: &Connection, me: Id, op: &str, q: &Value) -> Result<Value> {
             }
             Ok(json!({"ok":true}))
         }
-        "rotate_invite" => {
-            allow(rights(db, server, me)?, perm::ROTATE)?;
-            let code = invite();
+        "edit_server" | "rotate_invite" => {
+            let mask = rights(db, server, me)?;
+            if op == "edit_server" {
+                allow(mask, perm::EDIT_SERVER)?;
+                let name = label(q, "name", 48)?;
+                db.execute(
+                    "UPDATE servers SET name=? WHERE id=?",
+                    params![name, server],
+                )?;
+                if q.get("invite").is_none() || field(q, "invite")?.trim().is_empty() {
+                    return Ok(json!({"ok":true}));
+                }
+            }
+            allow(mask, perm::ROTATE)?;
+            let code = community_invite(db, q, Some(server))?;
+            db.execute(
+                "INSERT OR IGNORE INTO retired_invites(invite,server)
+                 SELECT invite,id FROM servers WHERE id=? AND length(invite)<=24",
+                [server],
+            )?;
             db.execute(
                 "UPDATE servers SET invite=? WHERE id=?",
                 params![code, server],

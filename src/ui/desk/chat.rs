@@ -162,6 +162,13 @@ impl Desk {
         win: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let typing = self.modal.is_some() || self.draft.read(cx).focus_handle(cx).is_focused(win);
+        if self.call_shortcut(event, typing) {
+            win.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let key = &event.keystroke;
         let m = key.modifiers;
         if event.is_held
@@ -223,17 +230,6 @@ impl Desk {
                 self.show_chat = true;
             }
             self.open(Dialog::Search, win, cx);
-        } else if m.control
-            && m.shift
-            && self.modal.is_none()
-            && let Some(c) = &self.call
-            && c.live.ready
-        {
-            match key.key.as_str() {
-                "m" => c.send(Command::Mic(!c.live.mic)),
-                "d" => c.send(Command::Deaf(!c.live.deaf)),
-                _ => return,
-            }
         } else {
             return;
         }

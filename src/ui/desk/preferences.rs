@@ -7,6 +7,7 @@ pub(super) enum Section {
     Audio,
     Screen,
     Studio,
+    #[cfg(windows)]
     Game,
     Window,
     Keys,
@@ -15,12 +16,13 @@ pub(super) enum Section {
 }
 
 impl Section {
-    fn all() -> [Self; 9] {
+    fn all() -> [Self; Self::Updates as usize + 1] {
         [
             Self::Account,
             Self::Audio,
             Self::Screen,
             Self::Studio,
+            #[cfg(windows)]
             Self::Game,
             Self::Window,
             Self::Keys,
@@ -52,7 +54,11 @@ impl Section {
             ),
             Self::Screen => Scene::new(
                 "屏幕共享",
-                "管理共享屏幕所需的 FFmpeg 组件。",
+                if cfg!(windows) {
+                    "管理共享屏幕所需的 FFmpeg 组件。"
+                } else {
+                    "管理主屏幕采集权限。"
+                },
                 "screen-share",
                 0x3252ad,
                 Art::Layers,
@@ -64,6 +70,7 @@ impl Section {
                 0x7652da,
                 Art::Wave,
             ),
+            #[cfg(windows)]
             Self::Game => Scene::new(
                 "游戏浮窗",
                 "在游戏中查看发言人、静音和共享状态。",
@@ -73,14 +80,14 @@ impl Section {
             ),
             Self::Window => Scene::new(
                 "窗口行为",
-                "选择点击关闭按钮或按 Alt + F4 时的操作。",
+                "选择关闭窗口时的操作。",
                 "monitor",
                 0x41438b,
                 Art::Layers,
             ),
             Self::Keys => Scene::new(
                 "快捷键",
-                "快速搜索消息，在通话中切换麦克风和耳机。",
+                "点击快捷键后按下新组合，Esc 取消，退格键清除。",
                 "keyboard",
                 0x525796,
                 Art::Keys,
@@ -104,6 +111,7 @@ impl Section {
 }
 
 impl Desk {
+    #[cfg(windows)]
     fn download_component(&mut self, cx: &mut Context<Self>) {
         if self.component.progress.is_some() || crate::ffmpeg::ready() {
             return;
@@ -497,6 +505,7 @@ impl Desk {
                     content.child(self.audio_options(compact, cx))
                 }
             }
+            #[cfg(windows)]
             Section::Screen => {
                 let downloading = self.component.progress.is_some();
                 let installed = crate::ffmpeg::ready() && !downloading;
@@ -538,6 +547,7 @@ impl Desk {
                         )
                     })
             }
+            #[cfg(windows)]
             Section::Game => content
                 .child(bold("浮窗显示", 15., WHITE))
                 .child(
@@ -601,6 +611,19 @@ impl Desk {
                         })),
                     )
                 }),
+            #[cfg(target_os = "macos")]
+            Section::Screen => content
+                .child(bold("系统屏幕录制权限", 16., WHITE))
+                .child(text(
+                    "首次共享时请允许 4dm 录制屏幕。可在系统设置的「隐私与安全性」中修改权限。",
+                    14.,
+                    LIGHT,
+                ))
+                .child(text(
+                    "主屏幕通过兼容模式共享，最高 720p / 10 FPS，不含系统声音。",
+                    14.,
+                    SOFT,
+                )),
             Section::Plugins => content
                 .child(bold("聊天命令", 14., WHITE))
                 .child(
@@ -631,36 +654,14 @@ impl Desk {
             Section::Updates => content
                 .child(bold("4dm 桌面客户端", 18., WHITE))
                 .child(self.update_panel(cx)),
-            Section::Keys => {
-                for (label, keys) in [
-                    ("全局搜索", "Ctrl K"),
-                    ("未读消息", "Ctrl I"),
-                    ("搜索当前对话", "Ctrl F"),
-                    ("通话中切换麦克风", "Ctrl Shift M"),
-                    ("通话中切换耳机", "Ctrl Shift D"),
-                    ("切换设置分区", "Ctrl ↑ / ↓"),
-                    ("关闭面板或返回", "Esc"),
-                ] {
-                    content = content.child(
-                        row()
-                            .gap(px(7.))
-                            .child(text(label, 14., LIGHT))
-                            .child(fill())
-                            .children(
-                                keys.split_whitespace()
-                                    .map(|k| badge(k, WHITE, BUTTON).py(px(5.)).px(px(11.))),
-                            ),
-                    );
-                }
-                content
-            }
+            Section::Keys => self.shortcut_page(cx),
         };
-        if !self.error.is_empty() {
+        if !self.error.is_empty() && self.section != Section::Keys {
             content = content.child(text(self.error.clone(), 14., RED));
         }
         let simple = matches!(
             self.section,
-            Section::Account | Section::Audio | Section::Studio | Section::Window
+            Section::Account | Section::Audio | Section::Studio | Section::Window | Section::Keys
         );
         let header = row()
             .gap(px(12.))
@@ -687,11 +688,15 @@ impl Desk {
             );
         if !simple {
             let (lead, sub) = match self.section {
+                #[cfg(windows)]
                 Section::Screen if crate::ffmpeg::ready() => {
                     ("共享组件已就绪", "在通话中点击「共享屏幕」选择画质。")
                 }
+                #[cfg(target_os = "macos")]
+                Section::Screen => ("系统屏幕采集", "在通话中点「共享屏幕」并确认后开始。"),
+                #[cfg(windows)]
                 Section::Screen => ("共享前需要安装组件", "安装完成后，由你确认何时开始共享。"),
-                Section::Keys => ("键盘操作", "组合键在 4dm 窗口处于前台时生效。"),
+                #[cfg(windows)]
                 Section::Game => (
                     "桌面浮窗",
                     if self.overlay.is_some() {

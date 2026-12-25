@@ -1,5 +1,5 @@
 //! Native call orchestration. Keep network round trips off the media and UI threads.
-use crate::settings::Sound;
+use crate::settings::{Sound, Voice};
 use crate::{Picture, client::Client, picture};
 use fourdm_audio::Audio;
 use fourdm_rtc::{Event, Session};
@@ -63,6 +63,7 @@ pub enum Command {
 enum Update {
     Live(Live),
     Note(String),
+    MicFailed,
     Done(String),
 }
 pub struct Call {
@@ -86,7 +87,7 @@ impl Call {
         channel: Id,
         name: String,
         me: Id,
-        sound: Sound,
+        audio: (Sound, Voice),
         answer: Option<String>,
     ) -> Result<Self, String> {
         let (tx, events) = mpsc::channel();
@@ -94,7 +95,8 @@ impl Call {
         let stop = Arc::new(AtomicBool::new(false));
         let latest: FrameSlot = Default::default();
         let setup = Job {
-            sound,
+            sound: audio.0,
+            voice: audio.1,
             client,
             destination: if server == 0 {
                 json!({"user":channel,"answer":answer})
@@ -139,7 +141,8 @@ impl Call {
         &mut self,
         frame: &mut Option<Picture>,
         win: &mut gpui_kit::Window,
-    ) -> (bool, Option<String>) {
+    ) -> (bool, Option<String>, bool) {
+        let mut mic_failed = false;
         let mut note = None;
         let mut dirty = false;
         loop {
@@ -157,6 +160,7 @@ impl Call {
                     self.live = state;
                     dirty = true;
                 }
+                Ok(Update::MicFailed) => mic_failed = true,
                 Ok(Update::Note(n)) => note = Some(n),
                 Ok(Update::Done(n)) => {
                     self.finished = true;
@@ -179,7 +183,7 @@ impl Call {
             }
             dirty = true;
         }
-        (dirty || note.is_some(), note)
+        (dirty || note.is_some(), note, mic_failed)
     }
     pub fn active(&self) -> bool {
         !self.finished
@@ -316,6 +320,7 @@ fn signaling(
 struct Job {
     destination: V,
     sound: Sound,
+    voice: Voice,
     client: Client,
     me: Id,
     stop: Arc<AtomicBool>,
@@ -413,6 +418,7 @@ impl Job {
         thread::spawn(move || signaling(client, destination, relay, stop, out, input));
         let mut current = Live::default();
         let mut sound = self.sound.clone();
+        let mut voice = self.voice.clone();
         let mut scan = Instant::now();
         let mut published = Live::default();
         let mut capture: Option<Capture> = None;
@@ -426,7 +432,11 @@ impl Job {
         let mut last_publish = Instant::now();
         let mut stamp = Instant::now();
         let mut frames = 0;
+        #[cfg(windows)]
         let mut installed = crate::ffmpeg::ready();
+        #[cfg(target_os = "macos")]
+        let h264 = false;
+        #[cfg(windows)]
         let mut h264 = installed && !cfg!(test) && fourdm_screen::h264_available();
 
         let mut previous = Vec::new();
@@ -438,12 +448,20 @@ impl Job {
                 }
                 if !current.ready {
                     current.ready = true;
+                    current.deaf = voice.deaf;
                     // Screen transport tests use synthetic peers and must not
                     // open a real WASAPI endpoint on a headless Windows host.
                     if !cfg!(test) {
                         let mut engine =
                             Audio::configured(sound.input.as_deref(), sound.output.as_deref());
                         apply_levels(&mut engine, &sound);
+                        engine.deafen(voice.deaf);
+                        if voice.mic
+                            && let Err(e) = engine.mic(true)
+                        {
+                            let _ = self.tx.send(Update::MicFailed);
+                            self.note(e);
+                        }
                         audio = Some(engine);
                         scan = Instant::now();
                     }
@@ -464,6 +482,12 @@ impl Job {
                         continue;
                     };
                     ids.push(id);
+                    if !current.people.contains_key(&id)
+                        && let Some(&level) = voice.peers.get(&id)
+                        && let Some(a) = &mut audio
+                    {
+                        a.peer_volume(id, level);
+                    }
                     current.people.entry(id).or_insert_with(|| Person {
                         name: peer["name"].as_str().unwrap_or_default().into(),
                         ..Person::default()
@@ -488,6 +512,7 @@ impl Job {
                     }
                 }
             }
+            #[cfg(windows)]
             if !installed && crate::ffmpeg::ready() {
                 installed = true;
                 h264 = fourdm_screen::h264_available();
@@ -505,7 +530,10 @@ impl Job {
                         if let Some(a) = &mut audio {
                             match a.mic(on) {
                                 Ok(()) => current.mic = on,
-                                Err(e) => self.note(e),
+                                Err(e) => {
+                                    let _ = self.tx.send(Update::MicFailed);
+                                    self.note(e);
+                                }
                             }
                         }
                     }
@@ -548,10 +576,12 @@ impl Job {
                             && current.people.contains_key(&id)
                             && id != self.me
                         {
+                            voice.peers.insert(id, level);
                             a.peer_volume(id, level);
                         }
                     }
                     Command::Share(h, fps, tier, system) => {
+                        #[cfg(windows)]
                         if !crate::ffmpeg::ready() {
                             self.note("请先在设置的「屏幕共享」中下载 FFmpeg");
                             continue;
@@ -593,6 +623,9 @@ impl Job {
                 if scan.elapsed() >= Duration::from_secs(1) {
                     let _ = a.refresh_devices();
                     scan = Instant::now();
+                }
+                if current.mic && !a.mic_enabled() {
+                    let _ = self.tx.send(Update::MicFailed);
                 }
                 current.mic = a.mic_enabled();
                 current.system = a.system_enabled();
@@ -912,7 +945,13 @@ mod tests {
             channel,
             "Voice".into(),
             a,
-            Sound::default(),
+            (
+                Sound::default(),
+                Voice {
+                    deaf: true,
+                    ..Default::default()
+                },
+            ),
             None,
         )
         .unwrap();
@@ -990,6 +1029,7 @@ mod tests {
                 && !state.people.contains_key(&b)
             {
                 assert_eq!(state.source, None);
+                assert!(state.deaf);
                 assert!(!state.mic && !state.system);
                 break;
             }

@@ -1,8 +1,10 @@
-# 4dm Windows 屏幕共享
+# 4dm 桌面屏幕共享
 
 调用 `Capture::start` 或 `Capture::fallback` 会开始采集整个主显示器。仅在用户同意共享后调用，停止共享时释放 `Capture`。画面可能包含通知和其他窗口。模块仅提供视频，语音由通话层传输。
 
-## 两种传输模式
+macOS 14 及以上通过 ScreenCaptureKit 采集主显示器，使用 JPEG 兼容模式，最高 1280 × 720、10 fps。系统录屏权限由用户授权。Mac 客户端不启动外部编码器，也不采集系统声音。
+
+## Windows 传输模式
 
 - H.264 使用按需下载的 FFmpeg 进程，支持 `Capture::with_bitrate(height, fps, tier)`，tier 为 0、1、2（省流、标准、高清）。每位观看者的目标码率单位为 Mbps。720p30 为 1.5/3/4.5，720p60 和 1080p30 为 2.5/4.5/6.5 与 2.5/4.5/7，1080p60 为 4/7/12，2160p30 为 8/14/20。`Capture::start` 选择标准档。按 NVIDIA NVENC、Intel QSV、AMD AMF、CPU libx264 的顺序尝试编码。解码先尝试硬件加速，失败后使用 CPU。实际帧率受设备和网络影响。
 - JPEG 兼容模式通过 Rust 调用 Win32 GDI，画面最大为 1280 × 720，最高约 10 fps。无需额外程序。若有接收方的 `h264_available()` 返回 `false`，通话层应调用 `Capture::fallback()`。编码器都不可用时也会切换到该模式。

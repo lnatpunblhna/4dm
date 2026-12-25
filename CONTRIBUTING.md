@@ -24,9 +24,21 @@ cargo run --locked -p fourdm
 
 客户端连接 `127.0.0.1:47830`。界面代码位于 `src/ui`，通话逻辑在 `src/call.rs`。组件文档见[音频处理](native-audio/README.md)、[屏幕共享](native-screen/README.md)、[WebRTC](native-rtc/README.md) 和[扩展](extensions/README.md)。
 
+### macOS 客户端
+
+在 macOS 14 或更新系统安装 Xcode（含 Swift 工具链）、稳定版 Rust 和 Python 3。用 `cargo run --locked -p fourdm` 调试，用以下命令打包。
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+bash build-macos.sh arm64
+bash build-macos.sh x64
+```
+
+不传架构时默认构建本机版本。产物在 `dist-macos/`，文件名与更新器匹配。脚本默认使用本地临时签名。可通过 `MACOS_SIGN_IDENTITY` 指定签名身份。公开分发前还需完成 Developer ID 签名及 Apple 公证。CI 的 macos 任务分别上传两种架构的 DMG 和校验文件。
+
 ## 测试
 
-仅修改服务端时，可在 Linux 或 Windows 运行 `cargo test --locked -p fourdm-server`。完整工作区在 Windows 上检查。
+仅修改服务端时，可在 Linux 或 Windows 运行 `cargo test --locked -p fourdm-server`。完整工作区在 Windows 和 macOS 上检查。
 
 ```powershell
 cargo fmt --all -- --check

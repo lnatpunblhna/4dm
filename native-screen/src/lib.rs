@@ -1,6 +1,9 @@
-//! Win32 primary-display screen sharing. A wire packet is one Annex B H.264
+//! Native primary-display screen sharing. A wire packet is one Annex B H.264
 //! access unit or a standalone JPEG. No browser, web server, or page is needed.
+#[cfg(windows)]
 mod gdi;
+#[cfg(target_os = "macos")]
+mod macos;
 mod process;
 
 use image::RgbaImage;
@@ -17,6 +20,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
 use windows_sys::Win32::UI::{HiDpi::*, WindowsAndMessaging::*};
 
 const MAX_PACKET: usize = 2 * 1024 * 1024;
@@ -51,6 +55,49 @@ struct Preset {
     source: Source,
 }
 
+#[cfg(target_os = "macos")]
+fn desktop_input(_: &mut Command, _: &str) -> Result<(), String> {
+    Err("macOS 使用系统屏幕采集".into())
+}
+
+#[cfg(windows)]
+fn desktop_input(cmd: &mut Command, rate: &str) -> Result<(), String> {
+    // Physical pixels, explicit origin and size. The default gdigrab
+    // rectangle spans *every* connected display.
+    let (w, h) = unsafe {
+        let old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let size = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        if !old.is_null() {
+            SetThreadDpiAwarenessContext(old);
+        }
+        size
+    };
+    if w <= 0 || h <= 0 {
+        return Err("未检测到主显示器".into());
+    }
+    cmd.args([
+        "-f",
+        "gdigrab",
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "1",
+        "-draw_mouse",
+        "1",
+        "-offset_x",
+        "0",
+        "-offset_y",
+        "0",
+        "-video_size",
+        &format!("{w}x{h}"),
+        "-framerate",
+        rate,
+        "-i",
+        "desktop",
+    ]);
+    Ok(())
+}
+
 impl Preset {
     fn configure(self, cmd: &mut Command, codec: &str) -> Result<(), String> {
         let (height, fps) = (self.height, self.fps);
@@ -63,42 +110,7 @@ impl Preset {
         let bitrate = self.kbps;
         let rate = fps.to_string();
         match self.source {
-            Source::Main => {
-                // Physical pixels, explicit origin and size. The default gdigrab
-                // rectangle spans *every* connected display.
-                let (w, h) = unsafe {
-                    let old =
-                        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-                    let size = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-                    if !old.is_null() {
-                        SetThreadDpiAwarenessContext(old);
-                    }
-                    size
-                };
-                if w <= 0 || h <= 0 {
-                    return Err("未检测到主显示器".into());
-                }
-                cmd.args([
-                    "-f",
-                    "gdigrab",
-                    "-probesize",
-                    "32",
-                    "-analyzeduration",
-                    "1",
-                    "-draw_mouse",
-                    "1",
-                    "-offset_x",
-                    "0",
-                    "-offset_y",
-                    "0",
-                    "-video_size",
-                    &format!("{w}x{h}"),
-                    "-framerate",
-                    &rate,
-                    "-i",
-                    "desktop",
-                ]);
-            }
+            Source::Main => desktop_input(cmd, &rate)?,
             #[cfg(test)]
             Source::Pattern => {
                 cmd.args([
@@ -285,7 +297,7 @@ impl Capture {
                 kbps,
                 source: Source::Main,
             },
-            0,
+            if cfg!(windows) { 0 } else { ENCODERS.len() },
         )
     }
     pub fn fallback() -> Result<Self, String> {
@@ -333,13 +345,22 @@ impl Capture {
         self.index = ENCODERS.len();
         let stop = self.stop.clone();
         thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            let Some(mut screen) = macos::Screen::main() else {
+                return;
+            };
+            #[cfg(windows)]
             // This dedicated thread never captures another display's coordinates.
             unsafe {
                 SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             }
             while !stop.load(Ordering::Acquire) {
                 let t = Instant::now();
-                let Some(frame) = gdi::desktop() else { break };
+                #[cfg(windows)]
+                let frame = gdi::desktop();
+                #[cfg(target_os = "macos")]
+                let frame = screen.frame();
+                let Some(frame) = frame else { break };
                 if tx.send(frame).is_err() {
                     break;
                 }
@@ -354,7 +375,7 @@ impl Capture {
             1 => "H.264 · Intel QSV",
             2 => "H.264 · AMD AMF",
             3 => "H.264 · x264 CPU",
-            _ => "JPEG · GDI 720p10",
+            _ => "JPEG · 720p10",
         }
         .to_owned()
     }

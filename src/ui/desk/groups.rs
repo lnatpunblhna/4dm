@@ -9,7 +9,7 @@ pub(super) fn member_label(member: &V) -> String {
         .collect()
 }
 
-const OPTIONS: [(i64, &str); 10] = [
+const OPTIONS: [(i64, &str); 11] = [
     (perm::SEND, "发送和编辑消息"),
     (perm::UPLOAD, "上传附件"),
     (perm::REACT, "添加表情回应"),
@@ -18,8 +18,9 @@ const OPTIONS: [(i64, &str); 10] = [
     (perm::ROTATE, "更换邀请码"),
     (perm::PIN, "置顶消息"),
     (perm::MODERATE, "删除他人消息"),
-    (perm::CHANNELS, "创建和删除频道"),
+    (perm::CHANNELS, "管理频道"),
     (perm::KICK, "移出普通成员"),
+    (perm::EDIT_SERVER, "编辑社区名称"),
 ];
 impl Desk {
     pub(super) fn group_list(&self, target: Option<Id>, cx: &mut Context<Self>) -> Div {
@@ -73,6 +74,9 @@ impl Desk {
     pub(super) fn group_editor(&self, gid: Id, cx: &mut Context<Self>) -> Div {
         let mut grid = row().flex_wrap().gap(px(8.));
         for (bit, label) in OPTIONS {
+            if bit == perm::EDIT_SERVER && !self.community_edits {
+                continue;
+            }
             let on = self.group_mask & bit != 0;
             grid = grid.child(
                 button(("permission", bit as usize))

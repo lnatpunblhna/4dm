@@ -5,6 +5,7 @@ mod groups;
 mod inbox;
 mod motion;
 mod preferences;
+mod shortcuts;
 use preferences::Section;
 mod profiles;
 mod station;
@@ -19,7 +20,9 @@ use super::*;
 use crate::call::Command;
 use crate::{call::Call, client::Client};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use fourdm_extensions::{Overlay, Plugins};
+#[cfg(windows)]
+use fourdm_extensions::Overlay;
+use fourdm_extensions::Plugins;
 use serde_json::{Value as V, json};
 use std::path::PathBuf;
 
@@ -63,6 +66,8 @@ enum Page {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dialog {
     Community,
+    EditCommunity(Id),
+    EditChannel(Id),
     Join,
     Channel,
     Voice,
@@ -207,8 +212,10 @@ pub struct Desk {
     password: Entity<InputState>,
     remember: bool,
     arg: Entity<InputState>,
+    invite_code: Entity<InputState>,
     draft: Entity<InputState>,
     shortcuts: FocusHandle,
+    keys: crate::keys::Keys,
     file: Option<PathBuf>,
     avatars: [Picture; 4],
     station: Station,
@@ -224,10 +231,14 @@ pub struct Desk {
     collections: bool,
     profiles: bool,
     account_controls: bool,
+    custom_invites: bool,
+    community_edits: bool,
     password_fields: Option<[Entity<InputState>; 3]>,
     group_mask: i64,
     updates: updates::Updates,
+    #[cfg(windows)]
     component: crate::ffmpeg::Download,
+    #[cfg(windows)]
     share_after_install: Option<Instant>,
     // None until a compatible server has answered hello.
     registration: Option<bool>,
@@ -245,7 +256,9 @@ pub struct Desk {
     online: bool,
     plugins: Plugins,
     plugin_error: String,
+    #[cfg(windows)]
     overlay: Option<Overlay>,
+    #[cfg(windows)]
     overlay_chat: bool,
     call: Option<Call>,
     frame: Option<Picture>,
@@ -269,9 +282,10 @@ impl Desk {
                 .placeholder("密码，至少 8 个字符")
         });
         let arg = cx.new(|cx| InputState::new(win, cx).placeholder("在此输入…"));
+        let invite_code = cx.new(|cx| InputState::new(win, cx).placeholder("自定义邀请码（选填）"));
         let draft =
             cx.new(|cx| InputState::new(win, cx).placeholder("发送消息，或输入 /help 查看命令"));
-        for (i, entity) in [&address, &username, &password, &arg, &draft]
+        for (i, entity) in [&address, &username, &password, &arg, &draft, &invite_code]
             .into_iter()
             .enumerate()
         {
@@ -290,7 +304,7 @@ impl Desk {
                         0 if s.page == Page::Address => s.authenticate(cx),
                         1 if s.page != Page::Home => focus(&s.password, win, cx),
                         2 if matches!(s.page, Page::Login | Page::Register) => s.authenticate(cx),
-                        3 if s.modal.is_some() => s.submit(win, cx),
+                        3 | 5 if s.modal.is_some() => s.submit(win, cx),
                         4 if s.modal.is_none() && s.page == Page::Home => s.send(win, cx),
                         _ => (),
                     }
@@ -299,6 +313,14 @@ impl Desk {
             })
             .detach();
         }
+        cx.observe_window_activation(win, |s, w, cx| {
+            if !w.is_window_active() {
+                s.keys.recording = None;
+                s.release_key(None);
+                cx.notify();
+            }
+        })
+        .detach();
         let executor = cx.background_executor().clone();
         cx.spawn_in(win, async move |weak, cx| {
             let mut interval = 100;
@@ -309,7 +331,7 @@ impl Desk {
                         s.tick(win, cx);
                         match &s.call {
                             Some(c) if c.live.source.is_some() => 15,
-                            Some(_) => 45,
+                            Some(_) => 20,
                             None => 100,
                         }
                     })
@@ -358,8 +380,10 @@ impl Desk {
             password,
             remember: true,
             arg,
+            invite_code,
             draft,
             shortcuts: cx.focus_handle(),
+            keys: crate::keys::Keys::load(),
             file: None,
             avatars,
             scroll: ScrollHandle::new(),
@@ -371,10 +395,14 @@ impl Desk {
             collections: false,
             profiles: false,
             account_controls: false,
+            custom_invites: false,
+            community_edits: false,
             password_fields: None,
             group_mask: perm::MEMBER,
             updates: updates::Updates::new(),
+            #[cfg(windows)]
             component: Default::default(),
+            #[cfg(windows)]
             share_after_install: None,
             registration: None,
             direct_calls: false,
@@ -391,7 +419,9 @@ impl Desk {
             online: true,
             plugins,
             plugin_error,
+            #[cfg(windows)]
             overlay: None,
+            #[cfg(windows)]
             overlay_chat: false,
             call: None,
             frame: None,
@@ -414,6 +444,7 @@ impl Desk {
         self.info_at = Instant::now();
     }
     fn tick(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
         if self.section != Section::Screen || self.modal != Some(Dialog::Settings) {
             self.share_after_install = None;
         } else if self.component.progress.is_some() {
@@ -431,22 +462,21 @@ impl Desk {
         if self.page == Page::Home && !self.shortcuts.contains_focused(win, cx) {
             self.shortcuts.focus(win, cx);
         }
-        if let Some(o) = &self.overlay {
-            while let Some(mute) = o.poll_voice_key() {
-                if let Some(c) = &self.call {
-                    c.send(if mute {
-                        Command::Mic(false)
-                    } else {
-                        Command::Deaf(!c.live.deaf)
-                    });
-                }
+        if component::WindowExt::has_active_dialog(win, cx) {
+            self.release_key(None);
+        }
+        self.poll_keys(cx);
+        #[cfg(windows)]
+        while let Some(mute) = self.overlay.as_ref().and_then(Overlay::poll_voice_key) {
+            if mute {
+                self.set_mic(false);
+            } else {
+                self.call_key(crate::keys::Action::Deaf, true);
             }
         }
         if let Some(call) = &mut self.call {
-            let (dirty, note) = call.tick(&mut self.frame, win);
-            self.audio
-                .peers
-                .retain(|id, _| call.live.people.contains_key(id));
+            let (dirty, note, mic_failed) = call.tick(&mut self.frame, win);
+
             if let Some(Dialog::Volume(id)) = self.modal
                 && !call.live.people.contains_key(&id)
             {
@@ -457,6 +487,11 @@ impl Desk {
                 if matches!(self.modal, Some(Dialog::Volume(_) | Dialog::Sharing)) {
                     self.modal = None;
                 }
+            }
+            if mic_failed && self.audio.voice.mic {
+                // The next join must not unexpectedly open a recovered input.
+                self.audio.voice.mic = false;
+                self.persist_voice();
             }
             if let Some(n) = note {
                 self.notify(n);
@@ -517,6 +552,15 @@ impl Desk {
                 match result {
                     Ok(snapshot) => {
                         s.online = true;
+                        if let Some(call) = &mut s.call
+                            && call.server > 0
+                            && call.server == snapshot.server
+                            && let Some(name) =
+                                find(&snapshot.channels, call.channel)["name"].as_str()
+                            && call.name != name
+                        {
+                            call.name = name.to_owned();
+                        }
                         let changed =
                             s.data.target != snapshot.target || s.data.server != snapshot.server;
                         let scroll = changed
@@ -676,6 +720,8 @@ impl Desk {
                 self.profiles = v["profiles"] == true;
                 self.direct_calls = v["direct_calls"] == true;
                 self.account_controls = v["account_controls"] == true;
+                self.custom_invites = v["custom_invites"] == true;
+                self.community_edits = v["community_edits"] == true;
                 if !["0.7.", "0.8.", "1.0."]
                     .iter()
                     .any(|prefix| st(&v, "version").starts_with(prefix))
@@ -697,13 +743,14 @@ impl Desk {
                     if self.remember {
                         if crate::session::save(&self.client, &v).is_err() {
                             let _ = crate::session::forget(&self.client.addr);
-                            self.notify("登录成功，Windows 未能保存登录状态");
+                            self.notify("登录成功，系统未能保存登录状态");
                         }
                     } else if crate::session::forget(&self.client.addr).is_err() {
                         self.notify("无法清除本机保存的登录状态");
                     }
                 }
                 self.user = json!({"id":id(&v),"name":st(&v,"name")});
+                self.audio.voice = settings::Voice::load(&self.client.addr, id(&v));
                 self.page = Page::Home;
                 self.online = true;
             }
@@ -733,7 +780,9 @@ impl Desk {
             "delete_channel" | "remove_friend" => {
                 self.data.target = 0;
             }
-            "rotate_invite" => {
+            "edit_channel" => self.notify("频道名称已更新"),
+            "edit_server" if v["invite"].is_null() => self.notify("社区名称已更新"),
+            "rotate_invite" | "edit_server" => {
                 cx.write_to_clipboard(ClipboardItem::new_string(st(&v, "invite")));
                 self.notify("新邀请码已复制");
             }
@@ -791,7 +840,7 @@ impl Desk {
     }
     fn logout(&mut self) {
         if crate::session::forget(&self.client.addr).is_err() {
-            self.notify("无法清除 Windows 凭据，请在凭据管理器中移除 4dm 登录");
+            self.notify("无法清除凭据，请在系统凭据管理器或钥匙串中移除 4dm 登录");
         }
         let client = self.client.clone();
         std::thread::spawn(move || {
@@ -809,15 +858,29 @@ impl Desk {
         self.install_data(Data::default());
         self.modal = None;
         self.call = None;
-        self.overlay = None;
-        self.overlay_chat = false;
+        #[cfg(windows)]
+        {
+            self.overlay = None;
+            self.overlay_chat = false;
+        }
         self.file = None;
         self.error.clear();
+    }
+    fn invite_input(&self) -> Option<&Entity<InputState>> {
+        let show = match self.modal {
+            Some(Dialog::Community | Dialog::Confirm("rotate_invite", _)) => true,
+            Some(Dialog::EditCommunity(server)) => {
+                server == self.data.server && self.data.can(perm::ROTATE)
+            }
+            _ => false,
+        };
+        (self.custom_invites && show).then_some(&self.invite_code)
     }
     fn open(&mut self, d: Dialog, win: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
+        #[cfg(windows)]
         if d == Dialog::Sharing && !crate::ffmpeg::ready() {
             self.system_audio = false;
             self.preferences(Section::Screen, win, cx);
@@ -854,12 +917,14 @@ impl Desk {
             self.scan_audio(cx);
         }
         if let Dialog::Volume(peer) = d {
-            let level = self.audio.peers.get(&peer).copied().unwrap_or(100);
+            let level = self.audio.voice.peers.get(&peer).copied().unwrap_or(100);
             self.audio.sliders[3].update(cx, |v, cx| v.set_value(level as f32, win, cx));
         }
         self.modal = Some(d);
         self.error.clear();
         let initial = match d {
+            Dialog::EditCommunity(server) => st(find(&self.data.servers, server), "name"),
+            Dialog::EditChannel(channel) => st(find(&self.data.channels, channel), "name"),
             Dialog::Group(g) => {
                 let data = find(&self.data.groups, g);
                 self.group_mask = data["permissions"].as_i64().unwrap_or(perm::MEMBER);
@@ -870,12 +935,20 @@ impl Desk {
             _ => String::new(),
         };
         self.arg.update(cx, |v, cx| v.set_value(initial, win, cx));
+        if let Some(input) = self.invite_input() {
+            clear(input, win, cx);
+            if matches!(d, Dialog::Confirm("rotate_invite", _)) {
+                focus(input, win, cx);
+            }
+        }
         if matches!(
             d,
             Dialog::Search
                 | Dialog::Group(_)
                 | Dialog::Edit(_)
                 | Dialog::Community
+                | Dialog::EditCommunity(_)
+                | Dialog::EditChannel(_)
                 | Dialog::Join
                 | Dialog::Channel
                 | Dialog::Voice
@@ -936,12 +1009,18 @@ impl Desk {
     }
     fn submit(&mut self, win: &mut Window, cx: &mut Context<Self>) {
         let a = value(&self.arg, cx);
-        let cmd = match self.modal {
+        let mut cmd = match self.modal {
             Some(Dialog::Inbox) => return self.search_inbox(None, cx),
             Some(Dialog::Group(g)) => {
                 json!({"op":"save_group","id":g,"name":a,"permissions":self.group_mask,"server":self.data.server})
             }
             Some(Dialog::Community) => json!({"op":"create_server","name":a}),
+            Some(Dialog::EditCommunity(server)) => {
+                json!({"op":"edit_server","server":server,"name":a})
+            }
+            Some(Dialog::EditChannel(channel)) => {
+                json!({"op":"edit_channel","server":self.data.server,"channel":channel,"name":a})
+            }
             Some(Dialog::Join) => json!({"op":"join_server","invite":a}),
             Some(Dialog::Channel | Dialog::Voice) => {
                 json!({"op":"create_channel","kind":if self.modal==Some(Dialog::Voice){"voice"}else{"text"},"server":self.data.server,"name":a})
@@ -978,6 +1057,9 @@ impl Desk {
             }
             _ => return,
         };
+        if let Some(input) = self.invite_input() {
+            cmd["invite"] = json!(value(input, cx));
+        }
         self.run(cmd, cx);
     }
     fn send(&mut self, win: &mut Window, cx: &mut Context<Self>) {
@@ -1323,6 +1405,13 @@ impl Desk {
                             .truncate()
                             .flex_1(),
                     )
+                    .when(self.community_edits && d.can(perm::EDIT_SERVER), |r| {
+                        r.child(
+                            tool("edit-community", "pencil", "编辑社区").on_click(cx.listener(
+                                move |s, _, w, cx| s.open(Dialog::EditCommunity(server), w, cx),
+                            )),
+                        )
+                    })
                     .when(d.groups_enabled(), |r| {
                         r.child(tool("groups", "shield", "管理身份组").on_click(
                             cx.listener(|s, _, w, cx| s.open(Dialog::Groups(None), w, cx)),
@@ -1502,13 +1591,18 @@ impl Desk {
                     tool("quick-sound", "headphones", "语音与音频")
                         .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Sound, w, cx))),
                 )
-                .child(
-                    tool("overlay", "gamepad-2", "游戏浮窗")
-                        .when(self.overlay.is_some(), |s| s.bg(rgb(0x336253)))
-                        .on_click(cx.listener(|s, _, _, cx| s.toggle_overlay(cx))),
-                ),
+                .map(|row| {
+                    #[cfg(windows)]
+                    let row = row.child(
+                        tool("overlay", "gamepad-2", "游戏浮窗")
+                            .when(self.overlay.is_some(), |s| s.bg(rgb(0x336253)))
+                            .on_click(cx.listener(|s, _, _, cx| s.toggle_overlay(cx))),
+                    );
+                    row
+                }),
         )
     }
+    #[cfg(windows)]
     fn update_overlay(&self) {
         let Some(o) = &self.overlay else { return };
         if let Some(c) = &self.call {
@@ -1576,6 +1670,7 @@ impl Desk {
             o.update("语音浮窗", &["等待加入通话".into(), o.voice_keys()]);
         }
     }
+    #[cfg(windows)]
     fn toggle_overlay(&mut self, cx: &mut Context<Self>) {
         if self.overlay.take().is_none() {
             match Overlay::start() {
@@ -1592,6 +1687,8 @@ impl Desk {
         }
         cx.notify();
     }
+    #[cfg(target_os = "macos")]
+    fn update_overlay(&self) {}
     fn members(&self, cx: &mut Context<Self>) -> Div {
         let mut members = col()
             .id("members")
@@ -1757,7 +1854,10 @@ impl Desk {
         .detach();
     }
     fn download(&mut self, file: Id, name: String, cx: &mut Context<Self>) {
-        let mut dir = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
+        let mut dir = PathBuf::from(
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .unwrap_or_default(),
+        );
         if dir.join("Downloads").is_dir() {
             dir.push("Downloads");
         }
@@ -1840,7 +1940,12 @@ impl Desk {
                     .on_click(cx.listener(|s, _, w, cx| s.open(Dialog::Search, w, cx))),
             );
         }
-        if d.can(perm::CHANNELS) && n != 0 {
+        if d.server > 0 && d.can(perm::CHANNELS) && n != 0 {
+            if self.community_edits {
+                head = head.child(tool("edit-channel", "pencil", "编辑频道").on_click(
+                    cx.listener(move |s, _, w, cx| s.open(Dialog::EditChannel(n), w, cx)),
+                ));
+            }
             head = head.child(tool("delete-channel", "trash", "删除频道").on_click(
                 cx.listener(move |s, _, w, cx| s.open(Dialog::Confirm("delete_channel", n), w, cx)),
             ));
@@ -2228,6 +2333,8 @@ impl Desk {
                 "创建社区",
             ),
             Dialog::Join => ("加入社区", "粘贴同一台服务器上的社区邀请码。", "加入社区"),
+            Dialog::EditCommunity(_) => ("编辑社区", "社区名称 · 最长 48 字", "保存修改"),
+            Dialog::EditChannel(_) => ("编辑频道", "频道名称 · 最长 48 字", "保存修改"),
             Dialog::Channel => ("新建文字频道", "输入频道名称", "创建文字频道"),
             Dialog::Voice => (
                 "新建语音频道",
@@ -2302,6 +2409,11 @@ impl Desk {
                 "",
             ),
             Dialog::Member(_) => ("社区成员", "", ""),
+            Dialog::Confirm("rotate_invite", _) => (
+                "更换邀请码",
+                "更换后，旧邀请码和网页邀请链接将立即失效。",
+                "确认更换邀请码",
+            ),
             Dialog::Confirm(op, _) => (
                 "确认操作",
                 match op {
@@ -2311,7 +2423,6 @@ impl Desk {
                     "delete_group" => "删除身份组？组内所有人将恢复普通成员权限，包括发言和语音。",
                     "delete_channel" => "永久删除整个频道及消息记录？",
                     "leave_server" => "离开该社区？重新加入需要邀请码。",
-                    "rotate_invite" => "生成新的社区邀请码？旧码将立即失效。",
                     _ => "确定将该成员移出社区？",
                 },
                 "确认",
@@ -2465,6 +2576,23 @@ impl Desk {
             Dialog::Confirm(..) => (),
             _ => card = card.child(field(&self.arg, "pencil", self.busy)),
         }
+        if let Some(input) = self.invite_input() {
+            let hint = if matches!(d, Dialog::EditCommunity(_)) {
+                card = card.child(text(
+                    format!("当前邀请码：{}", st(self.data.community(), "invite")),
+                    13.,
+                    MINT,
+                ));
+                "留空保留原码。填写新码后，旧码和旧链接立即失效。"
+            } else {
+                "留空自动生成随机码，适合私密社区。"
+            };
+            card = card.child(field(input, "user-plus", self.busy)).child(text(
+                format!("{hint}可用 4–24 位英文字母、数字、- 和 _，不区分大小写。"),
+                13.,
+                SOFT,
+            ));
+        }
         if !action.is_empty() {
             card = card.child(
                 solid(
@@ -2541,15 +2669,26 @@ impl Render for Desk {
                 }
             });
         }
+        if self.section != Section::Keys || self.modal != Some(Dialog::Settings) {
+            self.keys.recording = None;
+        }
         let home = self.page == Page::Home;
         let mut root = col()
             .track_focus(&self.shortcuts)
             .capture_key_down(
                 cx.listener(|s, event: &KeyDownEvent, w, cx| s.shortcut(event, w, cx)),
             )
+            .on_modifiers_changed(cx.listener(|s, e: &ModifiersChangedEvent, _, _| {
+                if s.keys.release_modifiers(e.modifiers) && s.ready() {
+                    s.apply_mic();
+                }
+            }))
+            .capture_key_up(cx.listener(|s, e: &KeyUpEvent, _, _| {
+                s.release_key(Some(&e.keystroke));
+            }))
             .size_full()
             .relative()
-            .font_family("Microsoft YaHei UI")
+            .font_family(crate::UI_FONT)
             .text_color(rgb(WHITE))
             .bg(rgb(BG))
             .child(

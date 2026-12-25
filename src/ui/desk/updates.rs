@@ -82,7 +82,12 @@ impl Desk {
                 s.updates.ready = result.is_ok();
                 match result {
                     Ok(()) => {
-                        s.updates.status = "校验通过，退出后安装".into();
+                        s.updates.status = if cfg!(target_os = "macos") {
+                            "校验通过，打开磁盘映像后将 4dm 拖到原位置替换"
+                        } else {
+                            "校验通过，退出后安装"
+                        }
+                        .into();
                         s.notify("新版已就绪，打开设置即可安装");
                     }
                     Err(e) => s.updates.status = e,
@@ -122,7 +127,12 @@ impl Desk {
         let label = if state.busy {
             "请稍候".to_string()
         } else if state.ready {
-            format!("退出并安装 {}", state.release.as_ref().unwrap().version)
+            let version = &state.release.as_ref().unwrap().version;
+            if cfg!(target_os = "macos") {
+                format!("退出并打开 {version} 安装包")
+            } else {
+                format!("退出并安装 {version}")
+            }
         } else if state.release.is_some() {
             "下载更新".into()
         } else {

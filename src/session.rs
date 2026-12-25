@@ -1,75 +1,110 @@
-//! Only persist the server-issued session, scoped to this Windows user and endpoint.
+//! Only persist the server-issued session, scoped to the OS user and endpoint.
 use crate::client::Client;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io;
-use windows_sys::Win32::Security::Credentials::*;
-
-fn target(addr: &str) -> Vec<u16> {
-    format!("4dm/session/{:x}", Sha256::digest(addr.as_bytes()))
-        .encode_utf16()
-        .chain([0])
-        .collect()
-}
+pub use store::forget;
+use store::{load, write};
 
 pub fn save(client: &Client, user: &Value) -> io::Result<()> {
-    let mut name = target(&client.addr);
-    let mut data = serde_json::to_vec(&json!({
+    let data = serde_json::to_vec(&json!({
         "id":user["id"], "name":user["name"], "token":client.token
     }))?;
-    let credential = CREDENTIALW {
-        Type: CRED_TYPE_GENERIC,
-        TargetName: name.as_mut_ptr(),
-        Persist: CRED_PERSIST_LOCAL_MACHINE,
-        CredentialBlob: data.as_mut_ptr(),
-        CredentialBlobSize: data
-            .len()
-            .try_into()
-            .map_err(|_| io::ErrorKind::InvalidData)?,
-        ..Default::default()
+    write(&client.addr, data)
+}
+
+#[cfg(target_os = "macos")]
+mod store {
+    use super::*;
+    use security_framework::passwords::{
+        delete_generic_password, get_generic_password, set_generic_password,
     };
-    // Both buffers remain owned and live for the synchronous call.
-    if unsafe { CredWriteW(&credential, 0) } == 0 {
-        return Err(io::Error::last_os_error());
+    const SERVICE: &str = "4dm/session";
+    fn account(addr: &str) -> String {
+        format!("{:x}", Sha256::digest(addr.as_bytes()))
     }
-    Ok(())
+    pub(super) fn write(addr: &str, data: Vec<u8>) -> io::Result<()> {
+        set_generic_password(SERVICE, &account(addr), &data).map_err(io::Error::other)
+    }
+    pub(super) fn load(addr: &str) -> Option<Value> {
+        serde_json::from_slice(&get_generic_password(SERVICE, &account(addr)).ok()?).ok()
+    }
+    pub fn forget(addr: &str) -> io::Result<()> {
+        match delete_generic_password(SERVICE, &account(addr)) {
+            Err(e) if e.code() == -25300 => Ok(()), // errSecItemNotFound
+            result => result.map_err(io::Error::other),
+        }
+    }
 }
 
-fn load(addr: &str) -> Option<Value> {
-    let name = target(addr);
-    let mut ptr = std::ptr::null_mut();
-    // The returned blob belongs to the credential and is valid up to CredFree.
-    unsafe {
-        if CredReadW(name.as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) == 0 {
-            return None;
-        }
-        let record = &*ptr;
-        let user = if !record.CredentialBlob.is_null() && record.CredentialBlobSize > 0 {
-            let data = std::slice::from_raw_parts(
-                record.CredentialBlob,
-                record.CredentialBlobSize as usize,
-            );
-            serde_json::from_slice(data).ok()
-        } else {
-            None
+#[cfg(windows)]
+mod store {
+    use super::*;
+    use windows_sys::Win32::Security::Credentials::*;
+
+    fn target(addr: &str) -> Vec<u16> {
+        format!("4dm/session/{:x}", Sha256::digest(addr.as_bytes()))
+            .encode_utf16()
+            .chain([0])
+            .collect()
+    }
+
+    pub(super) fn write(addr: &str, mut data: Vec<u8>) -> io::Result<()> {
+        let mut name = target(addr);
+        let credential = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: name.as_mut_ptr(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            CredentialBlob: data.as_mut_ptr(),
+            CredentialBlobSize: data
+                .len()
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+            ..Default::default()
         };
-        CredFree(ptr.cast());
-        user
+        // Both buffers remain owned and live for the synchronous call.
+        if unsafe { CredWriteW(&credential, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
-}
 
-pub fn forget(addr: &str) -> io::Result<()> {
-    let name = target(addr);
-    // name is NUL terminated and lives through the call.
-    if unsafe { CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(windows_sys::Win32::Foundation::ERROR_NOT_FOUND as i32) {
-            return Err(error);
+    pub(super) fn load(addr: &str) -> Option<Value> {
+        let name = target(addr);
+        let mut ptr = std::ptr::null_mut();
+        // The returned blob belongs to the credential and is valid up to CredFree.
+        unsafe {
+            if CredReadW(name.as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) == 0 {
+                return None;
+            }
+            let record = &*ptr;
+            let user = if !record.CredentialBlob.is_null() && record.CredentialBlobSize > 0 {
+                let data = std::slice::from_raw_parts(
+                    record.CredentialBlob,
+                    record.CredentialBlobSize as usize,
+                );
+                serde_json::from_slice(data).ok()
+            } else {
+                None
+            };
+            CredFree(ptr.cast());
+            user
         }
     }
-    Ok(())
-}
 
+    pub fn forget(addr: &str) -> io::Result<()> {
+        let name = target(addr);
+        // name is NUL terminated and lives through the call.
+        if unsafe { CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(windows_sys::Win32::Foundation::ERROR_NOT_FOUND as i32)
+            {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
 /// Called on the background executor after a successful hello. A network error
 /// must never destroy a valid session or sign the user into a cached profile.
 pub fn resume(client: &Client) -> Option<Value> {
@@ -125,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_session_is_scoped_and_does_not_store_the_password() {
+    fn session_is_scoped_and_does_not_store_the_password() {
         let client = Client {
             addr: format!("tls://{}.invalid:47830", uuid::Uuid::new_v4()),
             token: "test-session".into(),
