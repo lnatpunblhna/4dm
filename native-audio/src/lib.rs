@@ -2,6 +2,7 @@
 //! 48 kHz mono. The caller owns signaling and the transport.
 mod denoise;
 mod effects;
+mod playout;
 use cpal::{
     Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -10,6 +11,7 @@ use denoise::Denoiser;
 pub use denoise::NoiseMode;
 pub use effects::Effect;
 use opus1::{Application, Bitrate, Channels, OpusDecoder, OpusEncoder, SampleRate, Signal};
+use playout::{Track, limit};
 use sonora::{AudioProcessing, Config, StreamConfig as DspStream, config::GainController2};
 use std::{
     collections::{HashMap, VecDeque},
@@ -26,6 +28,7 @@ const RATE: u32 = 48_000;
 const BLOCK: usize = 480;
 const SAMPLES: usize = BLOCK * 2;
 const MAX_PACKET: usize = 1275;
+const MAX_DECODED: usize = 12 * BLOCK;
 const NEURAL: u8 = 8;
 const DEEP: u8 = 16;
 const GATE: u8 = 32;
@@ -308,11 +311,13 @@ struct Voice {
 }
 impl Voice {
     fn new(flags: u8, gain: Arc<AtomicU8>) -> Result<Self, String> {
-        let mut encoder = OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip)
+        // APM already conditions the microphone. Preserve the processed
+        // waveform without the VoIP preset's extra high-pass filter.
+        let mut encoder = OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Audio)
             .map_err(|e| e.to_string())?;
-        encoder.set_bitrate(Bitrate::BitsPerSecond(NonZeroU32::new(40_000).unwrap()));
+        encoder.set_bitrate(Bitrate::BitsPerSecond(NonZeroU32::new(64_000).unwrap()));
         encoder.set_signal(Signal::Voice);
-        encoder.set_complexity(6).map_err(|e| e.to_string())?;
+        encoder.set_complexity(9).map_err(|e| e.to_string())?;
         Ok(Self {
             encoder,
             apm: processor(config(flags)),
@@ -370,7 +375,7 @@ impl Voice {
             },
         );
         for x in &mut self.packet {
-            *x = (*x * gain).clamp(-1., 1.);
+            *x = limit(*x * gain);
         }
         let mut encoded = [0; MAX_PACKET];
         let n = self
@@ -381,9 +386,38 @@ impl Voice {
     }
 }
 
-struct Track {
-    samples: VecDeque<f32>,
-    gain: f32,
+struct Decoder {
+    opus: OpusDecoder,
+    expected_rtp: Option<(u64, u64)>,
+}
+impl Decoder {
+    // Only repair short, confirmed sequence gaps. Timestamp jumps by
+    // themselves are normal when a browser mutes or uses DTX.
+    fn decode(
+        &mut self,
+        packet: &[u8],
+        rtp: Option<(u64, u64)>,
+        pcm: &mut [f32; MAX_DECODED + 2 * SAMPLES],
+    ) -> Option<(usize, usize)> {
+        let mut repaired = 0;
+        if let Some((seq, time)) = rtp
+            && let Some((expected, next)) = self.expected_rtp
+            && seq > expected
+            && let Some(gap) = time.checked_sub(next)
+            && (120..=2 * SAMPLES as u64).contains(&gap)
+            && gap.is_multiple_of(120)
+        {
+            // The codec uses concealment when the following packet has no FEC.
+            repaired = self.opus.decode_fec(packet, gap as usize, pcm).unwrap_or(0);
+        }
+        let len = self
+            .opus
+            .decode(packet, MAX_DECODED, &mut pcm[repaired..])
+            .ok()?;
+        self.expected_rtp =
+            rtp.map(|(seq, time)| (seq.saturating_add(1), time.saturating_add(len as u64)));
+        Some((repaired, repaired + len))
+    }
 }
 struct Levels {
     output: u8,
@@ -436,28 +470,13 @@ impl Playback {
         self.update_gains();
     }
     fn enqueue(&mut self, peer: i64, pcm: &[f32]) {
-        let q = &mut self
-            .tracks
+        self.tracks
             .entry(peer)
-            .or_insert_with(|| Track {
-                samples: VecDeque::with_capacity(5 * SAMPLES),
-                gain: self.levels.gain(peer),
-            })
-            .samples;
-        // Limit accumulated delay after a network stall. A packet remains
-        // available to bridge a late callback when the queue is trimmed.
-        if q.len() > 4 * SAMPLES {
-            q.drain(..q.len() - SAMPLES);
-        }
-        q.extend(pcm.iter().copied());
+            .or_insert_with(|| Track::new(self.levels.gain(peer)))
+            .enqueue(pcm);
     }
     fn next(&mut self) -> f32 {
-        let x = self
-            .tracks
-            .values_mut()
-            .filter_map(|track| track.samples.pop_front().map(|x| x * track.gain))
-            .sum::<f32>()
-            .clamp(-1., 1.);
+        let x = limit(self.tracks.values_mut().map(Track::next).sum());
         if self.reference.len() >= BLOCK * 4 {
             self.reference.pop_front();
         }
@@ -634,7 +653,7 @@ pub struct Audio {
     effect: Arc<AtomicU32>,
     deaf: bool,
     played: Played,
-    decoders: HashMap<i64, OpusDecoder>,
+    decoders: HashMap<i64, Decoder>,
     errors: SyncSender<String>,
     events: Receiver<String>,
 }
@@ -1020,6 +1039,15 @@ impl Audio {
     }
 
     pub fn receive(&mut self, peer: i64, opus: &[u8]) -> bool {
+        self.receive_packet(peer, opus, None)
+    }
+
+    /// Browser microphone with extended RTP sequence and 48 kHz timestamp.
+    pub fn receive_rtp(&mut self, peer: i64, sequence: u64, timestamp: u64, opus: &[u8]) -> bool {
+        self.receive_packet(peer, opus, Some((sequence, timestamp)))
+    }
+
+    fn receive_packet(&mut self, peer: i64, opus: &[u8], rtp: Option<(u64, u64)>) -> bool {
         if opus.is_empty() || opus.len() > MAX_PACKET {
             return false;
         }
@@ -1029,20 +1057,28 @@ impl Audio {
             let Ok(dec) = OpusDecoder::new(SampleRate::Hz48000, Channels::Mono) else {
                 return false;
             };
-            entry.insert(dec);
+            entry.insert(Decoder {
+                opus: dec,
+                expected_rtp: None,
+            });
         }
         // Browser senders can change Opus packet duration during a call.
         // At 48 kHz the maximum 120 ms packet contains 5760 mono samples.
-        let mut pcm = [0.; 5760];
+        let mut pcm = [0.; MAX_DECODED + 2 * SAMPLES];
         let decoder = self.decoders.get_mut(&peer).unwrap();
-        let Ok(len) = decoder.decode(opus, pcm.len(), &mut pcm) else {
+        let Some((repaired, end)) = decoder.decode(opus, rtp, &mut pcm) else {
             return false;
         };
-        let samples = &pcm[..len];
         if !self.deaf && self.speaker.is_some() {
-            self.played.lock().unwrap().enqueue(peer, samples);
+            let mut mix = self.played.lock().unwrap();
+            // Don't add latency by replaying time already played as silence.
+            let skip = mix
+                .tracks
+                .get(&peer)
+                .map_or(repaired, |t| repaired.min(t.missing));
+            mix.enqueue(peer, &pcm[skip..end]);
         }
-        active(samples)
+        active(&pcm[repaired..end])
     }
 
     pub fn remove(&mut self, peer: i64) {
@@ -1165,13 +1201,14 @@ mod tests {
             let mut mix = audio.played.lock().unwrap();
             mix.enqueue(-1, &[0.25; SAMPLES]);
             mix.enqueue(-2, &[0.5; SAMPLES]);
+            prime(&mut mix);
             for _ in 0..BLOCK {
                 assert_eq!(mix.next(), 0.3125);
             }
             assert_eq!(mix.render_reference().0, [0.3125; BLOCK]);
         }
         audio.volumes(0, 500, 0);
-        assert_eq!(audio.played.lock().unwrap().next(), 1.);
+        assert_eq!(audio.played.lock().unwrap().next(), limit(1.));
         audio.volumes(100, 0, 200);
         assert_eq!(audio.played.lock().unwrap().next(), 0.);
         audio.deafen(true);
@@ -1180,12 +1217,21 @@ mod tests {
         let mut mix = audio.played.lock().unwrap();
         assert_eq!(mix.next(), 0.);
         mix.enqueue(1, &[0.25]);
+        prime(&mut mix);
         assert_eq!(mix.next(), 0.5);
         drop(mix);
         audio.remove(1);
         let mut mix = audio.played.lock().unwrap();
         mix.enqueue(1, &[0.25]);
+        prime(&mut mix);
         assert_eq!(mix.next(), 0.25);
+    }
+
+    fn prime(mix: &mut Playback) {
+        for _ in 0..SAMPLES {
+            assert_eq!(mix.next(), 0.);
+        }
+        mix.reference.clear();
     }
     #[test]
     fn microphone_volume_tracks_live_slider_after_processing() {
@@ -1222,12 +1268,54 @@ mod tests {
             }
         }
         assert_eq!(audio.decoders.len(), 17);
+        prime(&mut mix);
         assert!((mix.next() - 0.4).abs() < 0.0001);
         for i in 1..=16 {
             audio.remove(i);
             audio.remove(-i);
         }
         assert!(audio.decoders.is_empty());
+    }
+    #[test]
+    fn repairs_short_rtp_loss_but_not_mute_or_long_gaps() {
+        let mut encoder =
+            OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip).unwrap();
+        encoder.set_bitrate(Bitrate::BitsPerSecond(NonZeroU32::new(24_000).unwrap()));
+        encoder.set_signal(Signal::Voice);
+        encoder.set_inband_fec(opus1::InbandFec::On);
+        encoder.set_packet_loss_perc(15).unwrap();
+        let mut decoder = Decoder {
+            opus: OpusDecoder::new(SampleRate::Hz48000, Channels::Mono).unwrap(),
+            expected_rtp: None,
+        };
+        let mut packet = [0; MAX_PACKET];
+        let mut pcm = [0.; MAX_DECODED + 2 * SAMPLES];
+        let mut timestamp = u32::MAX as u64 - 6 * SAMPLES as u64;
+        for i in 0..24 {
+            let input: Vec<_> = (0..2)
+                .flat_map(|j| tone((2 * i + j) * BLOCK, 220.))
+                .collect();
+            let n = encoder.encode(&input, SAMPLES, &mut packet).unwrap();
+            timestamp += SAMPLES as u64;
+            if matches!(i, 5 | 9 | 10 | 16..=18) {
+                continue;
+            }
+            if i == 13 {
+                timestamp += SAMPLES as u64; // DTX, with contiguous sequence numbers
+            }
+            let rtp = Some((65_530 + i as u64, timestamp));
+            let (repaired, end) = decoder.decode(&packet[..n], rtp, &mut pcm).unwrap();
+            assert_eq!(end - repaired, SAMPLES);
+            match i {
+                6 => assert_eq!(repaired, SAMPLES),
+                11 => assert_eq!(repaired, 2 * SAMPLES),
+                _ => assert_eq!(repaired, 0),
+            }
+            if repaired > 0 {
+                assert!(active(&pcm[..repaired]));
+            }
+            assert!(active(&pcm[repaired..end]));
+        }
     }
     #[test]
     fn receive_accepts_variable_opus_packet_durations() {
@@ -1240,6 +1328,42 @@ mod tests {
             let len = encoder.encode(&pcm, pcm.len(), &mut packet).unwrap();
             assert!(audio.receive(1, &packet[..len]), "{blocks}0 ms");
         }
+    }
+    #[test]
+    fn opus_preserves_a_swept_fundamental_and_its_harmonics() {
+        // Isolate the codec from intentional changes by AEC, AGC and denoising.
+        let mut voice = Voice::new(0, Arc::new(AtomicU8::new(100))).unwrap();
+        let mut decoder = OpusDecoder::new(SampleRate::Hz48000, Channels::Mono).unwrap();
+        let delay = voice.encoder.lookahead();
+        let mut source = Vec::new();
+        let mut decoded = Vec::new();
+        for b in 0..400 {
+            let mic = std::array::from_fn(|i| {
+                let t = (b * BLOCK + i) as f32 / RATE as f32;
+                let phase = std::f32::consts::TAU * (150. * t + 15. * t * t);
+                let envelope = 0.5 + 0.5 * (std::f32::consts::TAU * 3. * t).sin();
+                envelope
+                    * (phase.sin() * 0.20
+                        + (phase * 3.).sin() * 0.09
+                        + (phase * 7.).sin() * 0.07
+                        + (phase * 14.).sin() * 0.04
+                        + (phase * 24.).sin() * 0.02)
+            });
+            source.extend_from_slice(&mic);
+            if let Some((packet, _)) = voice.process(&mic, &[0.; BLOCK], 0, 0) {
+                let mut pcm = [0.; SAMPLES];
+                assert_eq!(decoder.decode(&packet, SAMPLES, &mut pcm).unwrap(), SAMPLES);
+                decoded.extend_from_slice(&pcm);
+            }
+        }
+        let (mut signal, mut error) = (0.0f64, 0.0f64);
+        for (&a, &b) in source.iter().zip(&decoded[delay..]).skip(10 * BLOCK) {
+            signal += (a * a) as f64;
+            error += ((a - b) * (a - b)) as f64;
+        }
+        let snr = 10. * (signal / error).log10();
+        println!("Harmonic sweep SNR {snr:.2} dB");
+        assert!(snr > 24.);
     }
     #[test]
     fn raw_opus_48k_roundtrip_preserves_tone_frequency_and_duration() {
@@ -1343,17 +1467,15 @@ mod tests {
         }
     }
     #[test]
-    fn playback_keeps_tracks_separate_and_supplies_clipped_echo_reference() {
+    fn playback_keeps_tracks_separate_and_supplies_limited_echo_reference() {
         let mut mix = Playback::default();
-        for _ in 0..20 {
-            mix.enqueue(7, &[0.75; SAMPLES]);
-        }
-        assert!(mix.tracks[&7].samples.len() <= SAMPLES * 5);
+        mix.enqueue(7, &[0.75; SAMPLES]);
         mix.enqueue(11, &[0.5; SAMPLES]);
+        prime(&mut mix);
         for _ in 0..BLOCK {
-            assert_eq!(mix.next(), 1.);
+            assert_eq!(mix.next(), limit(1.25));
         }
-        assert_eq!(mix.render_reference().0, [1.; BLOCK]);
+        assert_eq!(mix.render_reference().0, [limit(1.25); BLOCK]);
         mix.tracks.remove(&7);
         assert_eq!(mix.next(), 0.5);
     }

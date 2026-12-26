@@ -603,6 +603,19 @@ impl Job {
 
                         last_state = Instant::now() - Duration::from_secs(2);
                     }
+                    Event::BrowserOpus {
+                        peer,
+                        sequence,
+                        timestamp,
+                        packet,
+                    } => {
+                        if current.people.get(&peer).is_some_and(|p| p.web)
+                            && let Some(a) = &mut audio
+                            && a.receive_rtp(peer, sequence, timestamp, &packet)
+                        {
+                            speak.insert(peer, Instant::now());
+                        }
+                    }
                     Event::Media(id, kind, bytes) => {
                         let Some(p) = current.people.get_mut(&id) else {
                             continue;

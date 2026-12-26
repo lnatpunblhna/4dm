@@ -113,10 +113,19 @@ export function browserCall({ $, el, btn, api, notice, refresh }) {
             ? await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false })
             : await navigator.mediaDevices.getUserMedia(
                 kind === "audio"
-                  ? { audio: { echoCancellation: true, noiseSuppression: true } }
+                  ? {
+                      audio: {
+                        echoCancellation: true,
+                        noiseSuppression: true,
+                        autoGainControl: true,
+                        sampleRate: { ideal: 48000 },
+                        channelCount: { ideal: 1 },
+                      },
+                    }
                   : { video: { width: { ideal: 960 } } },
               );
         next = stream.getTracks()[0];
+        if (kind === "audio" && "contentHint" in next) next.contentHint = "speech";
         if (current !== c || (device === "screen" && c.screenBlocked)) {
           next.stop();
           return;

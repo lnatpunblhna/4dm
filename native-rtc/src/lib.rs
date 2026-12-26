@@ -37,6 +37,13 @@ const LABELS: [&str; 3] = ["echo/opus", "echo/screen", "echo/state"];
 pub enum Event {
     Signal(i64, Value),
     Media(i64, u8, Vec<u8>),
+    /// Keep the extended RTP counters for loss recovery at the decoder.
+    BrowserOpus {
+        peer: i64,
+        sequence: u64,
+        timestamp: u64,
+        packet: Vec<u8>,
+    },
     Connected(i64, bool),
 }
 type Roster = BTreeMap<i64, (String, bool)>;
@@ -89,7 +96,7 @@ impl Outputs {
             Event::Media(_, SCREEN, _) => {
                 let _ = self.video.try_send(event);
             }
-            Event::Media(..) => {
+            Event::Media(..) | Event::BrowserOpus { .. } => {
                 let _ = self.events.try_send(event);
             }
         }
@@ -270,7 +277,12 @@ fn virtual_address(id: i64) -> SocketAddr {
 }
 impl RelaySockets {
     fn rtc(&self) -> Rtc {
-        let mut rtc = Rtc::new(Instant::now());
+        // The relay delivers over ordered TCP. A missing RTP packet should
+        // not hold subsequent speech for the default 15 packets / 1 second.
+        let mut rtc = Rtc::builder()
+            .set_reordering_size_audio(2)
+            .set_reordering_timeout_audio(Some(Duration::from_millis(10)))
+            .build(Instant::now());
         rtc.add_local_candidate(Candidate::host(self.addr, "udp").expect("virtual ICE candidate"));
         rtc
     }
@@ -478,10 +490,12 @@ impl Link {
                             && d.params.spec().codec == Codec::Opus
                             && (1..4096).contains(&d.data.len())
                         {
-                            let mut packet = Vec::with_capacity(d.data.len() + 1);
-                            packet.push(0);
-                            packet.extend_from_slice(&d.data);
-                            out.emit(Event::Media(peer, AUDIO, packet));
+                            out.emit(Event::BrowserOpus {
+                                peer,
+                                sequence: **d.seq_range.start(),
+                                timestamp: d.time.rebase(Frequency::FORTY_EIGHT_KHZ).numer(),
+                                packet: d.data.to_vec(),
+                            });
                         }
                     }
                     RtcEvent::ChannelOpen(cid, label) => {

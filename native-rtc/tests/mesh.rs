@@ -179,7 +179,8 @@ fn sustained_load() {
             if audio < seconds * 50 && start.elapsed() >= Duration::from_millis((audio * 20) as u64)
             {
                 for p in &mut peers {
-                    let mut data = vec![0; 128];
+                    // 20 ms at the desktop microphone's 64 kbps plus its tag.
+                    let mut data = vec![0; 161];
                     data[..8].copy_from_slice(&(start.elapsed().as_micros() as u64).to_le_bytes());
                     p.send(1, data);
                     if audio % 25 == 0 {

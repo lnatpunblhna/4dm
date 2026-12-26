@@ -89,10 +89,15 @@ fn browser_voice_round_trip() {
                     mic = serde_json::from_slice::<V>(&bytes).unwrap()["mic"] == true;
                     rtc.send(STATE, bytes);
                 }
-                Event::Media(_, OPUS, bytes) if mic => {
-                    assert_eq!(bytes[0], 0);
-                    decoded |= audio.receive(1, &bytes[1..]);
-                    rtc.send(OPUS, bytes);
+                Event::BrowserOpus {
+                    peer,
+                    sequence,
+                    timestamp,
+                    mut packet,
+                } if mic => {
+                    decoded |= audio.receive_rtp(peer, sequence, timestamp, &packet);
+                    packet.insert(0, 0);
+                    rtc.send(OPUS, packet);
                     echoed += 1;
                 }
                 _ => (),
