@@ -1,11 +1,19 @@
 use fourdm_rtc::{Event, Session};
 use std::{
     collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 fn mesh(count: usize) -> Vec<Session> {
+    mesh_with_delay(count, Arc::default())
+}
+
+fn mesh_with_delay(count: usize, delay: Arc<AtomicBool>) -> Vec<Session> {
     let (mut peers, relays): (Vec<_>, Vec<_>) = (1..=count as i64)
         .map(|n| Session::relayed(n).unwrap())
         .unzip();
@@ -15,8 +23,12 @@ fn mesh(count: usize) -> Vec<Session> {
         .collect();
     for (i, relay) in relays.into_iter().enumerate() {
         let targets = targets.clone();
+        let delay = delay.clone();
         thread::spawn(move || {
             for (to, data) in relay.outgoing {
+                if i == 0 && data.len() > 1000 && delay.swap(false, Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(20));
+                }
                 let (tx, wake) = &targets[to as usize - 1];
                 if tx.try_send((i as i64 + 1, data)).is_ok() {
                     let _ = wake.wake();
@@ -119,9 +131,14 @@ fn six_peer_mesh() {
 }
 #[test]
 fn screen_fragmentation_and_audio_priority() {
-    let mut peers = mesh(2);
+    let delay = Arc::new(AtomicBool::new(false));
+    let mut peers = mesh_with_delay(2, delay.clone());
     let start = Instant::now();
     let frame: Vec<_> = (0..2 * 1024 * 1024).map(|n| (n % 253) as u8).collect();
+    // An idle interval must not count against a newly queued voice packet's
+    // 60 ms lifetime when the first screen fragments fill the SCTP window.
+    thread::sleep(Duration::from_millis(90));
+    delay.store(true, Ordering::Relaxed);
     peers[0].send(2, frame.clone());
     thread::sleep(Duration::from_millis(1));
     peers[0].send(1, vec![90; 80]);

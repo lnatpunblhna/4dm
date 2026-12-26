@@ -417,14 +417,16 @@ impl Link {
             let _ = ch.write(true, data);
         }
     }
-    fn flush_video(&mut self) {
-        let Some(channel) = self.slots[1] else { return };
-        let Some(mut ch) = self.rtc.channel(channel) else {
-            return;
+    fn flush_video(&mut self, peer: i64, sockets: &RelaySockets, out: &Outputs) -> bool {
+        let Some(channel) = self.slots[1] else {
+            return true;
         };
         // Keep only a short prefix of the current frame in SCTP at once. That
         // leaves space for opportunistic Opus and control writes on every wake.
         while let Some(frame) = self.queued.front() {
+            let Some(mut ch) = self.rtc.channel(channel) else {
+                break;
+            };
             if ch.buffered_amount() >= 32 * 1024 {
                 break;
             }
@@ -441,7 +443,36 @@ impl Link {
             } else {
                 self.offset = end;
             }
+            if !self.drain(peer, sockets, out) {
+                return false;
+            }
         }
+        true
+    }
+
+    fn pump(&mut self, peer: i64, batch: &[Media], sockets: &RelaySockets, out: &Outputs) -> bool {
+        // Drain negotiation first. str0m timestamps timed SCTP messages using
+        // its last input, which may be older than the entire Opus lifetime
+        // after an idle period. Advance that clock BEFORE queuing new media.
+        if !self.drain(peer, sockets, out) {
+            return false;
+        }
+        let now = Instant::now();
+        if (!batch.is_empty() || now >= self.next)
+            && (self.rtc.handle_input(Input::Timeout(now)).is_err()
+                || !self.drain(peer, sockets, out))
+        {
+            return false;
+        }
+        // Poll to Timeout between writes. Voice and state get a chance to
+        // leave before any more fragments enter the SCTP send window.
+        for (kind, data) in batch {
+            self.send(*kind, data);
+            if *kind != SCREEN && !self.drain(peer, sockets, out) {
+                return false;
+            }
+        }
+        self.flush_video(peer, sockets, out)
     }
     fn incoming(&mut self, peer: i64, cid: ChannelId, data: Vec<u8>, out: &Outputs) -> bool {
         let Some(i) = self.slots.iter().position(|v| *v == Some(cid)) else {
@@ -614,6 +645,7 @@ impl Worker {
     }
     fn run(mut self) {
         let mut events = Events::with_capacity(32);
+        let mut batch = Vec::with_capacity(38);
         loop {
             let requests = std::mem::take(&mut *self.ctrl.lock().unwrap());
             if requests.closed {
@@ -656,31 +688,24 @@ impl Worker {
                     next = next.min(peer.retry);
                 }
             }
-            for (kind, data) in self
-                .audio
-                .try_iter()
-                .take(32)
-                .chain(self.screen.try_iter().take(6))
-            {
-                for link in self.peers.values_mut().filter_map(|p| p.link.as_mut()) {
-                    link.send(kind, &data);
-                }
-            }
+            batch.clear();
+            batch.extend(
+                self.audio
+                    .try_iter()
+                    .take(32)
+                    .chain(self.screen.try_iter().take(6)),
+            );
             for (&n, peer) in &mut self.peers {
                 let Some(link) = peer.link.as_mut() else {
                     continue;
                 };
-                link.flush_video();
-                let now = Instant::now();
-                if (now >= link.next && link.rtc.handle_input(Input::Timeout(now)).is_err())
-                    || !link.drain(n, &self.sockets, &self.out)
-                {
+                if !link.pump(n, &batch, &self.sockets, &self.out) {
                     peer.disconnect(n, &self.out);
                     continue;
                 }
                 next = next.min(link.next);
                 if !link.queued.is_empty() {
-                    next = next.min(now + Duration::from_millis(2));
+                    next = next.min(Instant::now() + Duration::from_millis(2));
                 }
             }
             {
