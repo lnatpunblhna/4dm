@@ -69,7 +69,9 @@ cargo test --locked --manifest-path native-rtc/Cargo.toml
 
 `build.ps1 -ServerAddress "tls://chat.example.com:47830"` 预填可编辑的服务器地址，本机已保存的地址优先。要构建固定地址版，请参考 `release-windows.ps1` 中的 `FOURDM_FIXED_SETUP` 和 `-ServerAddress`。构建客户端无需下载 FFmpeg。
 
-发布正式版本时使用 `v主版本.次版本.修订号` 标签。保留脚本生成的安装包文件名，通用版与固定地址版各自查找对应的更新。客户端依赖 GitHub Releases 提供的文件大小和 SHA-256 校验安装包。
+发布正式版本时使用 `v主版本.次版本.修订号` 标签。保留脚本生成的安装包文件名，并上传完整的 `SHA256SUMS.txt`。通用版和 macOS 版使用 GitHub Releases 更新。固定地址版只访问官网的 `updates/latest.json` 和 `downloads/v版本号/安装包名`，禁止重定向。所有版本均校验文件大小和 SHA-256。
+
+官网源码在 `website/`。使用 Python 3.11 或更高版本运行 `python website/build.py dist-release dist-site`，用 `python -m http.server 8000 --bind 127.0.0.1 --directory dist-site` 预览。正式发布后，`website.yml` 从最新正式版获取固定安装包与校验文件，核验后一起部署到 Pages。也可在 Actions 手动重新部署。迁移到独立域名时需要同步调整 `src/update.rs` 中的官网地址，旧站保留更新入口供已有客户端升级。
 
 ## 提交更改
 

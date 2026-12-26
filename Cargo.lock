@@ -2298,7 +2298,7 @@ dependencies = [
 
 [[package]]
 name = "fourdm"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "base64 0.22.1",
  "cpal",
@@ -2371,7 +2371,7 @@ dependencies = [
 
 [[package]]
 name = "fourdm-server"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "argon2",
  "async-trait",

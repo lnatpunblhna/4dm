@@ -11,8 +11,30 @@ use std::{
     time::Duration,
 };
 
-const API: &str = "https://api.github.com/repos/lnatpunblhna/4dm/releases/latest";
-const RELEASES: &str = "https://github.com/lnatpunblhna/4dm/releases/download";
+const WEBSITE: &str = "https://lnatpunblhna.github.io/4dm";
+const FROM_SITE: bool = cfg!(windows) && crate::settings::FIXED;
+
+pub fn source() -> &'static str {
+    if FROM_SITE { "4dm 官网" } else { "GitHub" }
+}
+
+fn manifest_url(site: bool) -> String {
+    if site {
+        format!("{WEBSITE}/updates/latest.json")
+    } else {
+        "https://api.github.com/repos/lnatpunblhna/4dm/releases/latest".into()
+    }
+}
+
+fn installer_url(site: bool, version: &Version) -> String {
+    // Never take an installer URL from the manifest or a chat server.
+    let base = if site {
+        format!("{WEBSITE}/downloads")
+    } else {
+        "https://github.com/lnatpunblhna/4dm/releases/download".into()
+    };
+    format!("{base}/v{version}/{SETUP}")
+}
 #[cfg(target_os = "macos")]
 const SETUP: &str = if cfg!(target_arch = "aarch64") {
     "4dm-macOS-arm64.dmg"
@@ -97,7 +119,8 @@ fn client() -> Result<Client> {
         .https_only(true)
         .connect_timeout(Duration::from_secs(8))
         .redirect(Policy::custom(|attempt| {
-            if attempt.previous().len() < 5
+            if !FROM_SITE
+                && attempt.previous().len() < 5
                 && matches!(
                     attempt.url().host_str(),
                     Some(
@@ -121,11 +144,11 @@ fn current() -> Version {
 }
 pub fn check() -> Result<Option<Release>> {
     let response = client()?
-        .get(API)
+        .get(manifest_url(FROM_SITE))
         .timeout(Duration::from_secs(18))
         .send()
-        .map_err(|_| "无法连接 GitHub，请稍后重试")?;
-    if response.status() == StatusCode::NOT_FOUND {
+        .map_err(|_| format!("无法连接 {}，请稍后重试", source()))?;
+    if !FROM_SITE && response.status() == StatusCode::NOT_FOUND {
         return Ok(None);
     }
     if !response.status().is_success() {
@@ -163,7 +186,7 @@ pub fn download(release: &Release) -> Result<()> {
         return Ok(());
     }
     let response = client()?
-        .get(format!("{RELEASES}/v{}/{SETUP}", release.version))
+        .get(installer_url(FROM_SITE, &release.version))
         .timeout(Duration::from_secs(300))
         .send()
         .and_then(|r| r.error_for_status())
@@ -210,6 +233,19 @@ pub fn cleanup() {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn fixed_updates_stay_on_the_website() {
+        let version = Version::new(1, 0, 6);
+        assert_eq!(manifest_url(true), format!("{WEBSITE}/updates/latest.json"));
+        assert_eq!(
+            installer_url(true, &version),
+            format!("{WEBSITE}/downloads/v1.0.6/{SETUP}")
+        );
+        assert!(manifest_url(false).starts_with("https://api.github.com/"));
+        assert!(installer_url(false, &version).starts_with("https://github.com/"));
+        #[cfg(windows)]
+        assert_eq!(FROM_SITE, crate::settings::FIXED_SETUP.is_some());
+    }
     fn sample() -> Value {
         json!({"tag_name":"v0.9.0","draft":false,"prerelease":false,"assets":[
             {"name":SETUP,"state":"uploaded","size":3,"digest":format!("sha256:{:x}",Sha256::digest(b"abc"))}

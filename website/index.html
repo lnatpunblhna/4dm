@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#11102b">
+  <meta name="description" content="下载 4dm 语音社区 Windows 固定地址版，和朋友组队语音、共享屏幕、分频道聊天。已内置服务器地址，安装后即可登录。">
+  <title>4dm 语音社区 · Windows 客户端下载</title>
+  <link rel="icon" href="4dm.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body id="top">
+  <a class="skip" href="#download">跳到下载</a>
+  <header class="wrap">
+    <a class="brand" href="#top"><img src="4dm.svg" width="40" height="40" alt="">4dm</a>
+    <nav aria-label="主导航">
+      <a href="#features">功能介绍</a>
+      <a href="#guide">快速上手</a>
+      <a href="#faq">常见问题</a>
+    </nav>
+    <a class="small" href="{{download}}" download>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
+      下载客户端
+    </a>
+  </header>
+  <main>
+    <section class="hero" id="download">
+      <img class="dusk" src="dusk.png" width="2172" height="724" alt="" fetchpriority="high">
+      <div class="wrap">
+        <div class="eyebrow">
+          <svg viewBox="0 0 32 24" aria-hidden="true"><path d="M2 10v4m7-9v14m7-17v20m7-15v10m7-7v4"/></svg>
+          4dm 语音社区
+        </div>
+        <h1>今晚，一起开麦</h1>
+        <p>和朋友组队语音、分享屏幕，<br>或是找个频道，聊聊今天发生的事。</p>
+        <a class="primary" href="{{download}}" download>
+          <svg viewBox="0 0 24 24" aria-hidden="true" class="windows"><path d="M1 4l9-1.3V11H1zm10.5-1.5L23 1v10H11.5zM1 12.5h9v8.8L1 20zm10.5 0H23V23l-11.5-1.5z"/></svg>
+          下载 Windows 版
+        </a>
+        <div class="meta">{{tag}} <span>·</span> x64 固定地址版 <span>·</span> {{size}}</div>
+      </div>
+    </section>
+
+    <section id="features" class="wrap">
+      <h2 class="hidden">功能介绍</h2>
+      <article>
+        <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="11" y="2" width="10" height="18" rx="5"/><path d="M5 14a11 11 0 0 0 22 0M16 25v5M11 30h10"/></svg>
+        <h3>听清每一句</h3>
+        <p>本地 AI 降噪，减少键盘声和风扇声。还能单独调整每位队友的音量。</p>
+      </article>
+      <article>
+        <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="4" width="28" height="20" rx="4"/><path d="M16 24v5M10 29h12m-6-10V9m-5 5 5-5 5 5"/></svg>
+        <h3>共享你的视角</h3>
+        <p>在桌面端分享游戏画面，和朋友一起复盘。需要时再开启系统声音。</p>
+      </article>
+      <article>
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M12 23l-8 5V9a5 5 0 0 1 5-5h14a5 5 0 0 1 5 5v9a5 5 0 0 1-5 5zM10 11h12m-12 5h7"/></svg>
+        <h3>给话题留个频道</h3>
+        <p>组队、闲聊各有去处。用讨论串接着聊，想找旧消息时跨频道搜索。</p>
+      </article>
+    </section>
+
+    <section id="guide" class="wrap split">
+      <div>
+        <h2>加入朋友的语音频道</h2>
+        <ol>
+          <li>安装并打开 4dm，注册或登录账号。服务器地址已填好。</li>
+          <li>点击左侧「+」，选择「加入社区」，粘贴朋友发来的邀请码。</li>
+          <li>双击语音频道加入。首次加入默认关麦，按住 <kbd>F8</kbd> 就能说话。</li>
+        </ol>
+      </div>
+      <div class="room" aria-hidden="true">
+        <div class="room-title">
+          <svg viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zM16 9q3 3 0 6m3-9q6 6 0 12"/></svg>
+          周末小队
+        </div>
+        <div class="friends">
+          <span><i></i>Mika</span><span><i></i>Aki</span><span><i></i>Sora</span>
+        </div>
+      </div>
+    </section>
+    <section id="faq" class="wrap split">
+      <h2>常见问题</h2>
+      <div>
+        <details>
+          <summary>固定地址版连接哪台服务器？</summary>
+          <p>此安装包只连接 <code>tls://39.108.94.28:47830</code>，无需手动填写地址。如果你想连接自己的服务器，请使用<a href="https://github.com/lnatpunblhna/4dm/releases/latest">通用版</a>。</p>
+        </details>
+        <details>
+          <summary>怎么更新客户端？</summary>
+          <p>从 1.0.6 起，固定地址版直接从本网站检查和下载更新。在「设置与扩展 → 版本更新」可以手动检查。旧版用户也可以完全退出 4dm 后，安装到原目录。</p>
+        </details>
+        <details>
+          <summary>如何校验安装包？</summary>
+          <p>Windows 安装包未做代码签名。在下载目录打开 PowerShell，运行下面的命令，将结果与本站提供的 SHA-256 逐位比对。如果不一致，请勿运行安装包。</p>
+          <code>Get-FileHash .\4dm-Setup-x64-TLS-39.108.94.28.exe -Algorithm SHA256</code>
+          <p>{{tag}} 的 SHA-256</p>
+          <code>{{digest}}</code>
+        </details>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap">
+    <a class="brand" href="#top"><img src="4dm.svg" width="28" height="28" alt="">4dm</a>
+    <a href="https://github.com/lnatpunblhna/4dm/blob/main/docs/guide.md">使用指南</a>
+    <a href="https://github.com/lnatpunblhna/4dm">开源项目 ↗</a>
+  </footer>
+</body>
+</html>

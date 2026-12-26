@@ -6,7 +6,7 @@
 
 **4dm 是一款可自行部署的开源社区聊天应用。** 通过 Windows、macOS 桌面客户端或浏览器，你可以和朋友按频道聊天、组队语音和共享屏幕。
 
-[下载](#下载) · [快速开始](#快速开始) · [使用指南](docs/guide.md) · [部署文档](server/docs/backend.md#运行与部署) · [反馈问题](https://github.com/lnatpunblhna/4dm/issues)
+[官网与固定版下载](https://lnatpunblhna.github.io/4dm/) · [全部下载](#下载) · [快速开始](#快速开始) · [使用指南](docs/guide.md) · [部署文档](server/docs/backend.md#运行与部署) · [反馈问题](https://github.com/lnatpunblhna/4dm/issues)
 
 <img src="docs/images/web-chat.png" width="720" alt="4dm 网页版，左侧为社区与频道，中间为带讨论串和附件的聊天记录，右侧为在线成员">
 
@@ -70,7 +70,7 @@ docker compose up -d --build
 [setup]: https://github.com/lnatpunblhna/4dm/releases/latest/download/4dm-Setup-x64.exe
 [mac-arm]: https://github.com/lnatpunblhna/4dm/releases/latest/download/4dm-macOS-arm64.dmg
 [mac-intel]: https://github.com/lnatpunblhna/4dm/releases/latest/download/4dm-macOS-x64.dmg
-[fixed]: https://github.com/lnatpunblhna/4dm/releases/latest/download/4dm-Setup-x64-TLS-39.108.94.28.exe
+[fixed]: https://lnatpunblhna.github.io/4dm/#download
 [portable]: https://github.com/lnatpunblhna/4dm/releases/latest/download/4dm-Windows-x64.zip
 [web]: https://github.com/lnatpunblhna/4dm/releases/latest/download/4dm-Windows-x64-Web.zip
 [linux]: https://github.com/lnatpunblhna/4dm/releases/latest/download/4dm-server-linux-amd64.tar.gz

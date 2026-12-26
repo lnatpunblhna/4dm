@@ -151,6 +151,8 @@ macOS 在通话中点「共享屏幕」并确认。系统使用 ScreenCaptureKit
 
 Windows 安装版默认自动检查并下载新版，便携版和 macOS 版默认关闭。可在「设置与扩展 → 版本更新」手动检查。升级前请保存草稿、结束通话并完全退出旧客户端。
 
+从 1.0.6 起，仅连接 `tls://39.108.94.28:47830` 的 Windows 固定地址版从 [4dm 官网](https://lnatpunblhna.github.io/4dm/)检查并下载新版本。旧版仍使用原更新渠道，也可以退出后从官网下载安装包覆盖升级。通用版和 macOS 版继续从 GitHub Releases 更新。1.0.6 与 1.0.5 使用相同的通话协议。
+
 macOS 配置保存在 `~/Library/Application Support/4dm`。Windows 配置保存在 `%APPDATA%\4dm`，首次读取时会尝试沿用旧版 `EchoRoom` 目录中的设置。客户端更新不会替换服务器数据库。
 
 从 0.x 升级到 1.0 时，先更新 Windows 客户端，再[备份数据库](../server/docs/backend.md#备份与恢复)并升级服务端。更换工作目录时用 `--db` 指定原数据库。旧版临时房间可在可信局域网运行 `4dm.exe --classic`，临时房间码与社区邀请码不通用。

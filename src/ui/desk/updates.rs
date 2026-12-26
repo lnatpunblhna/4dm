@@ -18,7 +18,7 @@ impl Updates {
             last: None,
             release: None,
             ready: false,
-            status: "从 GitHub 获取正式版".into(),
+            status: format!("从 {} 获取正式版", update::source()),
         }
     }
 }
