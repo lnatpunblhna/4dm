@@ -454,11 +454,14 @@ impl Link {
         // Drain negotiation first. str0m timestamps timed SCTP messages using
         // its last input, which may be older than the entire Opus lifetime
         // after an idle period. Advance that clock BEFORE queuing new media.
+        // Preserve the initial immediate tick and any timer that woke the
+        // worker. Polling after negotiation can report a later deadline.
+        let due = self.next;
         if !self.drain(peer, sockets, out) {
             return false;
         }
         let now = Instant::now();
-        if (!batch.is_empty() || now >= self.next)
+        if (!batch.is_empty() || now >= due.min(self.next))
             && (self.rtc.handle_input(Input::Timeout(now)).is_err()
                 || !self.drain(peer, sockets, out))
         {
