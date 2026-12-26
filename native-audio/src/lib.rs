@@ -3,6 +3,7 @@
 mod denoise;
 mod effects;
 mod playout;
+mod resample;
 use cpal::{
     Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -12,6 +13,7 @@ pub use denoise::NoiseMode;
 pub use effects::Effect;
 use opus1::{Application, Bitrate, Channels, OpusDecoder, OpusEncoder, SampleRate, Signal};
 use playout::{Track, limit};
+use resample::Resample;
 use sonora::{AudioProcessing, Config, StreamConfig as DspStream, config::GainController2};
 use std::{
     collections::{HashMap, VecDeque},
@@ -444,44 +446,53 @@ impl Levels {
         scale(peer) * scale(self.output) * scale(system)
     }
 }
+// The call thread hands off decoded packets. The output callback owns the
+// jitter buffers and can play them even while another thread holds the lock.
+struct Pending {
+    fresh: Option<Track>,
+    packets: VecDeque<(Box<[f32]>, usize)>,
+    samples: usize,
+}
 #[derive(Default)]
 struct Playback {
     levels: Levels,
-    tracks: HashMap<i64, Track>,
+    tracks: HashMap<i64, Pending>,
     // A short ring of actual playout samples, including silence and clipping.
     reference: VecDeque<f32>,
     output_ms: i32,
 }
 impl Playback {
-    fn update_gains(&mut self) {
-        for (&id, track) in &mut self.tracks {
-            track.gain = self.levels.gain(id);
-        }
-    }
     fn volumes(&mut self, output: u16, system: u16) {
         self.levels.output = percent(output);
         self.levels.system = percent(system);
-        self.update_gains();
     }
     fn peer_volume(&mut self, peer: i64, value: u16) {
         self.levels
             .peers
             .insert(peer.unsigned_abs(), percent(value));
-        self.update_gains();
     }
-    fn enqueue(&mut self, peer: i64, pcm: &[f32]) {
-        self.tracks
-            .entry(peer)
-            .or_insert_with(|| Track::new(self.levels.gain(peer)))
-            .enqueue(pcm);
-    }
-    fn next(&mut self) -> f32 {
-        let x = limit(self.tracks.values_mut().map(Track::next).sum());
-        if self.reference.len() >= BLOCK * 4 {
-            self.reference.pop_front();
+    fn enqueue(&mut self, peer: i64, pcm: &[f32], repaired: usize) {
+        let pending = self.tracks.entry(peer).or_insert_with(|| Pending {
+            fresh: Some(Track::new(self.levels.gain(peer))),
+            packets: VecDeque::new(),
+            samples: 0,
+        });
+        // Bound the handoff even if a device stops issuing callbacks.
+        while pending.samples + pcm.len() > MAX_DECODED {
+            let Some((old, _)) = pending.packets.pop_front() else {
+                break;
+            };
+            pending.samples -= old.len();
         }
-        self.reference.push_back(x);
-        x
+        let skip = if pending.fresh.is_some() && pending.packets.is_empty() {
+            repaired
+        } else {
+            0
+        };
+        pending.samples += pcm.len() - skip;
+        pending
+            .packets
+            .push_back((pcm[skip..].into(), repaired - skip));
     }
     fn render_reference(&mut self) -> (Block, i32) {
         let mut out = [0.; BLOCK];
@@ -495,6 +506,50 @@ impl Playback {
         }
         // The AEC analyzes at capture time; subtract time already spent in the ring.
         (out, self.output_ms - lag)
+    }
+}
+
+#[derive(Default)]
+struct Mixer {
+    tracks: HashMap<i64, Track>,
+    reference: VecDeque<f32>,
+}
+impl Mixer {
+    fn sync(&mut self, played: &Played) {
+        let Ok(mut inbox) = played.try_lock() else {
+            return;
+        };
+        let Playback { levels, tracks, .. } = &mut *inbox;
+        self.tracks.retain(|peer, _| tracks.contains_key(peer));
+        for (&peer, pending) in tracks {
+            // Removing and rejoining between callbacks must reset the track.
+            if let Some(track) = pending.fresh.take() {
+                self.tracks.insert(peer, track);
+            }
+            let track = self.tracks.get_mut(&peer).unwrap();
+            track.gain = levels.gain(peer);
+            for (pcm, repaired) in pending.packets.drain(..) {
+                // Don't replay missing time already rendered as silence.
+                track.enqueue(&pcm[repaired.min(track.missing)..]);
+            }
+            pending.samples = 0;
+        }
+    }
+    fn next(&mut self) -> f32 {
+        let x = limit(self.tracks.values_mut().map(Track::next).sum());
+        if self.reference.len() >= BLOCK * 4 {
+            self.reference.pop_front();
+        }
+        self.reference.push_back(x);
+        x
+    }
+    fn publish_reference(&mut self, played: &Played, output_ms: i32) {
+        if let Ok(mut inbox) = played.try_lock() {
+            let excess = (inbox.reference.len() + self.reference.len()).saturating_sub(4 * BLOCK);
+            inbox.reference.drain(..excess);
+            inbox.reference.append(&mut self.reference);
+            inbox.output_ms = output_ms;
+        }
     }
 }
 struct Microphone {
@@ -516,22 +571,6 @@ fn music_encoder() -> Result<OpusEncoder, String> {
     Ok(encoder)
 }
 
-// Continuous sample conversion, retaining fractional phase across callbacks.
-struct Resample {
-    phase: u32,
-    previous: f32,
-}
-impl Resample {
-    fn push(&mut self, current: f32, source: u32, mut emit: impl FnMut(f32)) {
-        self.phase += RATE;
-        while self.phase >= source {
-            self.phase -= source;
-            emit(current + (self.previous - current) * (self.phase as f32 / RATE as f32));
-        }
-        self.previous = current;
-    }
-}
-
 fn output<T: SizedSample + FromSample<f32>>(
     device: &Device,
     cfg: &StreamConfig,
@@ -540,34 +579,28 @@ fn output<T: SizedSample + FromSample<f32>>(
     pulse: Arc<Pulse>,
 ) -> Result<Stream, String> {
     let channels = cfg.channels as usize;
-    let rate = cfg.sample_rate.0;
-    let mut phase = rate;
-    let (mut x0, mut x1) = (0., 0.);
+    let mut resample = Resample::new(RATE, cfg.sample_rate.0);
+    let mut mix = Mixer {
+        reference: VecDeque::with_capacity(4 * BLOCK),
+        ..Default::default()
+    };
+    played.lock().unwrap().tracks.clear();
     let stream = device
         .build_output_stream(
             cfg,
             move |data: &mut [T], info| {
                 pulse.mark();
-                let Ok(mut q) = played.try_lock() else {
-                    data.fill(T::EQUILIBRIUM);
-                    return;
-                };
+                mix.sync(&played);
                 let ts = info.timestamp();
-                q.output_ms = ts
+                let output_ms = ts
                     .playback
                     .duration_since(&ts.callback)
                     .unwrap_or(Duration::from_millis(10))
                     .as_millis() as i32;
                 for dst in data.chunks_exact_mut(channels) {
-                    while phase >= rate {
-                        x0 = x1;
-                        x1 = q.next();
-                        phase -= rate;
-                    }
-                    let y = x0 + (x1 - x0) * (phase as f32 / rate as f32);
-                    dst.fill(T::from_sample(y));
-                    phase += RATE;
+                    dst.fill(T::from_sample(resample.pull(|| mix.next())));
                 }
+                mix.publish_reference(&played, output_ms);
             },
             report,
             None,
@@ -590,13 +623,9 @@ where
     f32: FromSample<T>,
 {
     let channels = cfg.channels as usize;
-    let rate = cfg.sample_rate.0;
     let mut block = [0.; BLOCK];
     let mut cursor = 0;
-    let mut resample = Resample {
-        phase: 0,
-        previous: 0.,
-    };
+    let mut resample = Resample::new(cfg.sample_rate.0, RATE);
     let stream = device
         .build_input_stream(
             cfg,
@@ -610,7 +639,7 @@ where
                     .as_millis() as i32;
                 for src in data.chunks_exact(channels) {
                     let x = src.iter().map(|s| f32::from_sample(*s)).sum::<f32>() / channels as f32;
-                    resample.push(x.clamp(-1., 1.), rate, |v| {
+                    resample.push(x.clamp(-1., 1.), |v| {
                         block[cursor] = v;
                         cursor += 1;
                         if cursor == BLOCK {
@@ -1070,13 +1099,10 @@ impl Audio {
             return false;
         };
         if !self.deaf && self.speaker.is_some() {
-            let mut mix = self.played.lock().unwrap();
-            // Don't add latency by replaying time already played as silence.
-            let skip = mix
-                .tracks
-                .get(&peer)
-                .map_or(repaired, |t| repaired.min(t.missing));
-            mix.enqueue(peer, &pcm[skip..end]);
+            self.played
+                .lock()
+                .unwrap()
+                .enqueue(peer, &pcm[..end], repaired);
         }
         active(&pcm[repaired..end])
     }
@@ -1087,7 +1113,6 @@ impl Audio {
         play.tracks.remove(&peer);
         if peer > 0 {
             play.levels.peers.remove(&peer.unsigned_abs());
-            play.update_gains();
         }
     }
 
@@ -1177,8 +1202,8 @@ mod tests {
         assert!(audio.take_error().is_none());
         {
             let mut play = audio.played.lock().unwrap();
-            play.enqueue(3, &[0.5; SAMPLES]);
-            play.next();
+            play.enqueue(3, &[0.5; SAMPLES], 0);
+            play.reference.push_back(0.);
         }
         audio.output = Selection::new(Some("耳机C"));
         assert!(audio.route_output(Some(&empty)).is_err());
@@ -1189,45 +1214,54 @@ mod tests {
     #[test]
     fn levels_apply_to_queued_and_future_tracks_and_echo_reference() {
         let mut audio = Audio::detached(None, None);
+        let mut mix = Mixer::default();
         {
-            let mut mix = audio.played.lock().unwrap();
-            mix.enqueue(1, &[0.25; SAMPLES]);
-            mix.enqueue(2, &[0.5; SAMPLES]);
+            let mut q = audio.played.lock().unwrap();
+            q.enqueue(1, &[0.25; SAMPLES], 0);
+            q.enqueue(2, &[0.5; SAMPLES], 0);
         }
         audio.volumes(100, 50, 25);
         audio.peer_volume(1, 200);
         audio.peer_volume(2, 0);
         {
-            let mut mix = audio.played.lock().unwrap();
-            mix.enqueue(-1, &[0.25; SAMPLES]);
-            mix.enqueue(-2, &[0.5; SAMPLES]);
+            let mut q = audio.played.lock().unwrap();
+            q.enqueue(-1, &[0.25; SAMPLES], 0);
+            q.enqueue(-2, &[0.5; SAMPLES], 0);
+            drop(q);
+            mix.sync(&audio.played);
             prime(&mut mix);
             for _ in 0..BLOCK {
                 assert_eq!(mix.next(), 0.3125);
             }
-            assert_eq!(mix.render_reference().0, [0.3125; BLOCK]);
+            mix.publish_reference(&audio.played, 10);
+            assert_eq!(
+                audio.played.lock().unwrap().render_reference().0,
+                [0.3125; BLOCK]
+            );
         }
         audio.volumes(0, 500, 0);
-        assert_eq!(audio.played.lock().unwrap().next(), limit(1.));
+        mix.sync(&audio.played);
+        assert_eq!(mix.next(), limit(1.));
         audio.volumes(100, 0, 200);
-        assert_eq!(audio.played.lock().unwrap().next(), 0.);
+        mix.sync(&audio.played);
+        assert_eq!(mix.next(), 0.);
         audio.deafen(true);
         audio.volumes(100, 100, 100);
         audio.deafen(false);
-        let mut mix = audio.played.lock().unwrap();
+        mix.sync(&audio.played);
         assert_eq!(mix.next(), 0.);
-        mix.enqueue(1, &[0.25]);
+        audio.played.lock().unwrap().enqueue(1, &[0.25; BLOCK], 0);
+        mix.sync(&audio.played);
         prime(&mut mix);
         assert_eq!(mix.next(), 0.5);
-        drop(mix);
         audio.remove(1);
-        let mut mix = audio.played.lock().unwrap();
-        mix.enqueue(1, &[0.25]);
+        audio.played.lock().unwrap().enqueue(1, &[0.25], 0);
+        mix.sync(&audio.played);
         prime(&mut mix);
         assert_eq!(mix.next(), 0.25);
     }
 
-    fn prime(mix: &mut Playback) {
+    fn prime(mix: &mut Mixer) {
         for _ in 0..SAMPLES {
             assert_eq!(mix.next(), 0.);
         }
@@ -1255,19 +1289,24 @@ mod tests {
     fn decodes_many_members_and_reclaims_their_tracks() {
         let mut audio = Audio::detached(None, None);
         let mut voice = Voice::new(0, audio.gain.clone()).unwrap();
-        let mut mix = Playback::default();
+        let mut mix = Mixer::default();
         for i in 1..=16 {
             voice.process(&tone(0, 400.), &[0.; BLOCK], 0, 0);
             let (packet, _) = voice
                 .process(&tone(BLOCK, 400.), &[0.; BLOCK], 0, 0)
                 .unwrap();
             assert!(audio.receive(i, &packet), "voice {i}");
-            mix.enqueue(i, &[0.025; SAMPLES]);
+            audio
+                .played
+                .lock()
+                .unwrap()
+                .enqueue(i, &[0.025; SAMPLES], 0);
             if i == 16 {
                 assert!(audio.receive(-i, &packet), "screen audio");
             }
         }
         assert_eq!(audio.decoders.len(), 17);
+        mix.sync(&audio.played);
         prime(&mut mix);
         assert!((mix.next() - 0.4).abs() < 0.0001);
         for i in 1..=16 {
@@ -1434,18 +1473,18 @@ mod tests {
     #[test]
     fn input_conversion_has_no_cumulative_clock_drift() {
         for rate in [16000, 44100, 48000, 96000] {
-            let mut resampler = Resample {
-                phase: 0,
-                previous: 0.,
-            };
+            let mut resampler = Resample::new(rate, RATE);
             let mut count = 0;
             for _ in 0..rate {
-                resampler.push(0.5, rate, |v| {
-                    assert!((0.0..=0.5).contains(&v));
+                resampler.push(0.5, |v| {
+                    assert!(v.is_finite() && v.abs() <= 1.);
+                    if count > BLOCK {
+                        assert!((v - 0.5).abs() < 1e-5);
+                    }
                     count += 1;
                 });
             }
-            assert_eq!(count, RATE);
+            assert_eq!(count, RATE as usize);
         }
     }
     #[test]
@@ -1467,15 +1506,44 @@ mod tests {
         }
     }
     #[test]
+    fn contended_output_plays_buffered_audio_and_preserves_echo_history() {
+        let played = Played::default();
+        let mut mix = Mixer::default();
+        played.lock().unwrap().enqueue(1, &[0.4; SAMPLES], 0);
+        mix.sync(&played);
+        prime(&mut mix);
+        let mut busy = played.lock().unwrap();
+        mix.sync(&played);
+        for _ in 0..BLOCK {
+            assert_eq!(mix.next(), 0.4);
+        }
+        mix.publish_reference(&played, 10);
+        assert!(busy.reference.is_empty());
+        for _ in 0..100 {
+            busy.enqueue(1, &[0.2; SAMPLES], 0);
+        }
+        assert!(busy.tracks[&1].samples <= MAX_DECODED);
+        drop(busy);
+        mix.sync(&played);
+        mix.publish_reference(&played, 10);
+        assert_eq!(played.lock().unwrap().render_reference().0, [0.4; BLOCK]);
+    }
+    #[test]
     fn playback_keeps_tracks_separate_and_supplies_limited_echo_reference() {
-        let mut mix = Playback::default();
-        mix.enqueue(7, &[0.75; SAMPLES]);
-        mix.enqueue(11, &[0.5; SAMPLES]);
+        let played = Played::default();
+        let mut mix = Mixer::default();
+        played.lock().unwrap().enqueue(7, &[0.75; SAMPLES], 0);
+        played.lock().unwrap().enqueue(11, &[0.5; SAMPLES], 0);
+        mix.sync(&played);
         prime(&mut mix);
         for _ in 0..BLOCK {
             assert_eq!(mix.next(), limit(1.25));
         }
-        assert_eq!(mix.render_reference().0, [limit(1.25); BLOCK]);
+        mix.publish_reference(&played, 10);
+        assert_eq!(
+            played.lock().unwrap().render_reference().0,
+            [limit(1.25); BLOCK]
+        );
         mix.tracks.remove(&7);
         assert_eq!(mix.next(), 0.5);
     }
